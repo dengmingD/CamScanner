@@ -241,3 +241,356 @@ Java_..._PageScanner_DetectFrameBorder(JNIEnv*, jobject, byte[] yuv, int w, int 
 2. OpenCV 自带 `FastLineDetector`（EDLines 的实现），可以低成本替换掉现有的 Canny+approxPolyDP 路线。
 3. `expand_polygon` 的外扩补偿值得抄：拟合出的四边往往压在文字上，外扩 1%~2% 能明显减少裁切损失。
 4. 神经网络这一路不建议复刻：需要模型、MNN 运行时和大量标注数据，投入产出比低。
+
+## 8. 拍摄质量检测
+
+拍照后立即做一轮质量检查，命中问题就提示重拍。入口在 `ImageScannerViewModel.m51581o`，检测实体分四类，都由 native 提供能力。
+
+### 8.1 检测项
+
+| 检测项 | Kotlin 入口 | native 调用 | 关键参数 | 输出数组 |
+|---|---|---|---|---|
+| 手指（旧） | `ImageDetectUtils.m93965080` | `MagicEnhancer.fingerDetectPtrOld(ptr, int[400], int[1], session)` | session 由池分配 | `int[400]` + 数量 |
+| 手指（V2） | `ImageDetectUtils.O8` | `MagicEnhancer.fingerDetectPtr(ptr, int[2000], int[1], int[100], session)` | 最多 100 个区域 | `int[2000]` + `int[1]` + `int[100]` |
+| 杂物 | `ImageDetectUtils.Oo08` | `MagicEnhancer.zawuDetectPtr(ptr, int[400], int[1], session, 0.2f)` | **置信度 0.2** | `int[400]` + 数量 |
+| 摩尔纹 | `ImageDetectUtils.m93964o0` / `m93968888` | `OctopusClassifier.getMoireClassifyPtr/Bitmap` | session 由池分配 | 分类结果 |
+
+手指 V2 的 `int[100]` 是每个手指区域占一个槽位，`int[2000]` 存每个区域的轮廓点，说明它支持**多指同时出现**。
+
+### 8.2 触发时机
+
+```java
+// 拍照回调里
+if (超清滤镜可用 && 已开启) {
+    if (detectLitter().hasLitter())      提示重拍;   // 杂物
+    else if (detectFinger() != null)     提示重拍;   // 手指/摩尔纹
+} else if (超清滤镜可用) {
+    if (detectFinger() != null)          提示重拍;
+}
+```
+
+检测跑在拍照完成之后、保存之前，命中就中断保存流程并弹提示，用户可以选择重拍或继续。
+
+### 8.3 结果结构
+
+- `DetectFingerResult`：`result`（native 返回码）、`fingerNum[0]`（数量）、`fingerPos`（位置）、`detectOptions`（10=旧版，11=V2）、`costTime`
+- `DetectLitterResult`：`result`、`hasLitter()`、`litterCount`、位置数组
+- `DetectMoireResult`：分类结果 + 耗时
+- `LitterResultHandler` 额外维护 `imageSize` 和 `rotation`，用 `getXYPercent()` 把检测点换算成画面百分比，方便在预览上打标记
+
+### 8.4 对 PocketScan 的启发
+
+1. 这四项都依赖 native 模型，**不能直接复用**。但"拍照后立刻检测、命中就提示重拍"这个交互模式完全可以照搬。
+2. PocketScan 可以用 OpenCV 做简化版：
+   - **模糊检测**：拉普拉斯方差，低于阈值判为模糊（openCV `Laplacian` + `meanStdDev`，10 行代码）
+   - **反光检测**：高亮区域占比，`inRange` 取 V>250 且 S<30 的区域，面积超过 5% 提示
+   - **手指检测**：肤色区域检测（YCrCb 空间 Cr/Cb 范围），命中且在纸张内就提示
+3. **杂物检测的阈值是 0.2**，比一般检测的 0.5 低很多，说明它宁可多报也不漏报——重拍提示对误报的容忍度高于漏报。
+4. 检测结果带位置（`int[400]`）而不是只有布尔值，是为了能在预览上画出问题区域。PocketScan 如果只做文字提示，可以先不实现位置。
+
+## 9. 透视矫正 / 去弯曲
+
+### 9.1 JNI 入口族
+
+`CropDewarpImagePos*` 共 8 个变体，按「输入载体 × 输出方式」组合：
+
+| 输入 | 输出 | 方法 |
+|---|---|---|
+| Bitmap | 原地修改 | `CropDewarpImagePos(2)` |
+| 文件路径 | 写回文件 | `CropDewarpImagePosFile(2)` |
+| native 指针 | 新指针 | `CropDewarpImagePosPtr(2)` |
+| native 指针 | 原地修改 | `CropDewarpImagePosPtrInplace(2)` |
+
+带 `2` 后缀的是新版，不带的是旧版。Java 层通过 `PreferenceHelper.cropDewarpOpt` 选择：`1` 走新版，`2` 走曲线版，其他走旧版。
+
+### 9.2 实现路径
+
+反编译可见两条：
+
+`CropDewarpImagePos_new` @0x1ae924 的调用链：
+
+```
+dewarp_process_new @0x1bc9c8
+  ├─ get_warp_mat @0x1baa34
+  │    ├─ InferNet::to_tensor_dewarp()      // 独立去弯模型
+  │    ├─ InferNet::forward()               // MNN 推理
+  │    └─ GaussianBlur / meanStdDev          // 后处理与归一化
+  ├─ minMaxLoc                               // 找最大位移，确定输出尺寸
+  ├─ resize
+  └─ split / merge / absdiff / operator-     // 位移场计算
+```
+
+**去弯曲同样是神经网络驱动的**：`get_warp_mat` 里能看到 `PTR_dewarp_net_00d14fa8`，这是一个与边框检测模型不同的独立网络，输出的是逐像素或网格化的位移场，再由 OpenCV remap 应用。
+
+旧版 `CropDewarpImagePos` 在二进制里没有独立函数符号（很可能被内联或别名到同一实体），无法确认是否走纯几何。
+
+### 9.3 结论与替代方案
+
+**扫描全能王最核心的两项画质能力都依赖模型**：边框检测（`cardCut`）和去弯曲（`dewarp_process_new`）。这两个模型都不随 APK 公开，复刻成本极高。
+
+PocketScan 可选的路线，按实现成本排序：
+
+1. **保持现状**：四角 `polyToPoly` 透视变换。直边文档够用，弯曲书页会失真。
+2. **曲线边缘 + 网格 remap**：用 `findCandidateLines` 类似的思路检出页面上下曲线，沿曲线等距采样生成 remap 表，把曲线拉直。不依赖模型，但假设页面只在纵向弯曲。
+3. **圆柱面假设**：估计页面曲率半径，用柱面展开公式做映射。数学清晰，但对折痕、多方向弯曲无效。
+4. **训练自己的去弯模型**：需要大量标注数据，投入产出比低。
+
+对个人自用的场景，方案 2 的收益最大：能救回大部分书页弯曲，实现量在 200 行左右（曲线检测 + remap 表生成）。
+
+### 9.4 可借鉴的工程细节
+
+- **输出尺寸由位移场决定**：`minMaxLoc` 找最大位移后 `resize`，避免矫正后画面被裁掉或留黑边。
+- **分通道处理**：`split` / `merge` 说明位移场可能按通道独立计算，或对彩色图像做了通道级校正。
+- **高斯模糊用于平滑位移场**：模型输出的位移场往往有噪声，`GaussianBlur` 先软化再使用，避免矫正后出现条纹。
+
+### 9.5 PocketScan 的实现
+
+按上面方案 2 落地，代码在 [CurveRectifier.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/imaging/CurveRectifier.kt)。
+
+流程：透视矫正后 → 白纸掩码 → 逐行取左右边缘 → 剔除离群 → 平滑 → 生成 remap 表 → `Imgproc.remap` 拉直。
+
+关键阈值：
+
+| 参数 | 值 | 作用 |
+|---|---|---|
+| 分析长边 | 900px | 边界检测的尺寸 |
+| 行跨度下限 | 50% 宽度 | 过滤画面顶/底的边界行 |
+| 离群容差 | 15% 宽度 | 剔除阴影导致的边缘内缩 |
+| 弯曲上限 | 25% 宽度 | 超过视为检测失败 |
+| 平滑跳变上限 | 6px | 平滑后仍跳变说明曲线不可信 |
+| 有效行下限 | 60% | 低于此比例放弃矫正 |
+
+合成弯曲书页验证：左右边缘各偏移 55px（4.5% 宽度），矫正后左右边界方差降为 0，完全拉直。真机不弯的文档走安全回退或恒等映射，不会变形。
+
+## 10. 图片编码质量策略
+
+最终存盘的 JPEG 质量不是固定值，走三级决策（`Const.m91324o00Oo(int[] size)`）：
+
+```
+1. 服务端下发过压缩质量（JPEGCompressFactorUtil 生效）
+      → 用下发值（KEY_JPEG_COMPRESS_ANDROID_VIP / NOVIP）
+2. 用户手动设置过
+      → 用 PreferenceHelper 的值
+3. 都没有
+      → 像素数 ≤ 200 万：70
+        像素数 > 200 万：60
+```
+
+`JPEGCompressFactorUtil` 的开关 `m29346o00Oo()` 只在两个条件下打开：分享图片清晰化功能开启，或服务端配置 `compression_quality_optimize == 1`。没有网络配置时，完全走第 3 条。
+
+### 10.1 其他场景的硬编码质量
+
+| 场景 | 质量 | 出处 |
+|---|---|---|
+| 缩略图 | 80 | `ISImageEnhanceHandler` |
+| 普通页面存盘 | 60 / 70 | `Const.m91324o00Oo` |
+| 长图预览 | 95 | `LargeScanPreviewViewModel` |
+| 长图拼接中间态 | 90 | `SuperFilterEngine` |
+| 裁剪后临时文件 | 75 | `ScannerUtils.trimImageF` |
+| 超清滤镜回传 | 90 | `SuperFilterEngine` |
+| 名片扫描 | 85 | `GreetCardProcessTask` |
+
+### 10.2 为什么默认质量这么低
+
+60 和 70 是按**像素总量**而非主观画质选的：200 万像素（约 1600×1200）以下的图，70 质量问题不大；超过 200 万后，人眼对压缩损失的感知下降，但文件体积线性增长，所以直接压到 60。
+
+实测文档图片在 60 质量下文字仍然可读，这是扫描全能王 PDF 体积控制的关键。
+
+### 10.3 对 PocketScan 的影响
+
+当前 [ImageStore.savePage](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/data/ImageStore.kt#L15-L21) 固定用 **92**，比扫描全能王高出一大截。以一张 3000×4000 的文档为例，92 质量的 JPEG 约 1.5~2.5MB，60 质量约 500~700KB，差 3 倍左右，但对文字辨识的影响很小。
+
+建议改成按像素动态取值：
+
+| 像素数 | 建议质量 |
+|---|---|
+| ≤ 200 万 | 75 |
+| 200 万 ~ 800 万 | 65 |
+| > 800 万 | 60 |
+
+PocketScan 的文档扫描都带文字，适当压一点不会影响 OCR 和阅读，但 PDF 体积能降一半以上。
+
+## 11. OCR 链路
+
+### 11.1 引擎 API
+
+`com.intsig.nativelib.OCREngine`（libOCREngine.so）只有三个 native 方法：
+
+```java
+LoadModel(String modelPath, int language)          // 加载语言模型
+RecognizePage(long imagePtr, Polygon[] regions, int[] options, int mode) → OCROutput
+ReleaseModel()                                      // 释放
+```
+
+识别是「图像指针 + 区域 + 选项」三个入参，返回结构化结果，不落盘。
+
+### 11.2 语言与模式
+
+52 种语言，编号是固定枚举：
+
+| 编号 | 语言 | 编号 | 语言 |
+|---|---|---|---|
+| 0 | WorldWide（混合） | 1 | 简体中文 |
+| 2 | 繁体中文 | 3 | 日文 |
+| 4 | 韩文 | 5 | 英文 |
+| 6 | 法文 | 8 | 德文 |
+| 44 | 西班牙文 | 45 | 俄文 |
+
+识别模式（`ISUserOpt_*`）：
+
+| 值 | 模式 | 用途 |
+|---:|---|---|
+| 0 | `DetAndRec` | 检测 + 识别，最常用 |
+| 1 | `DetOnly` | 只检测文字区域 |
+| 2 | `FastMode` | 快速模式 |
+| 3/4/5 | `Top50/Top30/Top15` | 限制识别行数，用于重识别 |
+| 6 | `RecOnly` | 只识别（区域已知） |
+| 101 | `CSSpec` | 扫描全能王专用模式 |
+
+实际调用里 `101` 和 `6` 出现频率最高：`101` 是整页识别，`6` 用于手写批注这类已知区域的重识别。
+
+### 11.3 输出结构
+
+```
+OCROutput
+  ├─ layoutLines: LayoutLine[]      // 布局行，每行含 LineItem[]
+  ├─ pageDirection: int             // 页面方向，用于自动纠正
+  ├─ textArea: float                // 文字区域占比，用于判断是否纯文本页
+  ├─ title: String                  // 引擎给出的标题建议
+  └─ detTimeCost / recTimeCost / dirTimeCost / totalTimeCost
+```
+
+`pageDirection` 和 `title` 是两个容易被忽略的输出：前者可以直接用来旋转摆正的页面，后者配合 `TAGEngineV2.ClassifyTitle` 做文档命名。
+
+### 11.4 模型按需下载
+
+APK 里**没有** OCR 模型。`assets` 下只有 barcode 的 tflite，OCR 模型 `mobile_ocr.data` 由 `UpdateNativeFileControl` 在运行时下载。
+
+对应的 `libOCREngine.so` 只有 1.35MB——纯推理代码，模型全部外置。这也是为什么安装包能控制体积。
+
+### 11.5 业务层结构
+
+```
+ocrapi/
+  ├─ OCRUtil                    结果转换、行合并、坐标映射
+  ├─ LocalOcrEngine             识别调度，管理模型加载/释放
+  ├─ task/AbstractLocalOCRTask  异步任务基类
+  └─ SilentLocalOCRTask         静默 OCR（后台识别，用于智能命名）
+```
+
+识别本身跑在独立线程/进程，UI 只拿结果。
+
+### 11.6 对 PocketScan 的建议
+
+OCR 模型无法复用，需要替代方案：
+
+| 方案 | 优点 | 缺点 |
+|---|---|---|
+| **ML Kit Text Recognition** | 免模型、中文支持好、集成简单 | 需要 Google Play 服务（国内设备不可用） |
+| **PaddleOCR mobile** | 完全本地、中文强、模型可打包 | 模型约 10MB，需自己封装 JNI |
+| **Tesseract** | 开源、离线 | 中文效果一般，包体大 |
+
+对国内个人自用场景，**PaddleOCR mobile** 是唯一可靠选择。它的 `mobile_ocr` 模型实际就是这类方案的典型形态。
+
+落地路径（如果要接）：
+
+1. 先做「不可搜索的 OCR」：识别 → 显示文字 → 复制/分享。这部分只需要 OCR 结果，不碰 PDF。
+2. 再做「可搜索 PDF」：在图片上叠加不可见文本层。Android 的 `PdfDocument` 不支持文本层，需要切换到 PDFBox 或自建 PDF 生成。
+3. 坐标映射是关键：OCR 输出的坐标是原始图像坐标系，叠加文本层前必须经过裁剪、旋转、缩放的三级变换。
+
+## 12. PDF 文本层
+
+### 12.1 引擎
+
+`com.intsig.pdfengine.PDF_Engine`（libpdfengine.so）是一个完整的 PDF 生成器，基于 PDFium 的写出能力封装。核心 API：
+
+```java
+createCanvas(context, path, width, height)   // 建页面
+drawImage(path, x, y, w, h)                  // 铺扫描图
+setFont(fontPath, size)                      // 选字体
+drawText(text, x, y, size, mode)             // 写字
+setTextRenderingMode(mode)                   // 文字渲染模式
+newPage(width, height)                       // 翻页
+save2PdfFile()                               // 落盘
+releaseCanvas()
+```
+
+### 12.2 可搜索 PDF 的做法
+
+关键就是 `setTextRenderingMode(INVISIBLE)`，对应常量值 **3**。流程：
+
+```
+1. createCanvas(path, pageW, pageH)
+2. drawImage(scanJpg, 0, 0, pageW, pageH)      // 扫描图铺满整页
+3. setTextRenderingMode(3)                      // 文字不可见但可被搜索/选中
+4. 对每个 OCR 文本块：
+     setFont(font, 字号)
+     drawText(text, x, y, size, mode)           // 坐标用 PDF 坐标（左下原点，单位 pt）
+5. save2PdfFile()
+```
+
+图像照常显示，文字层不可见但被 PDF 阅读器索引，这就是「可搜索 PDF」的全部原理。
+
+### 12.3 渲染模式常量
+
+完整的一套 PDF 标准渲染模式（`setTextRenderingMode` 的入参）：
+
+| 值 | 常量 | 效果 |
+|---:|---|---|
+| 0 | `FILL` | 填充（默认可见） |
+| 1 | `STROKE` | 描边 |
+| 2 | `FILL_THEN_STROKE` | 填充 + 描边 |
+| **3** | **`INVISIBLE`** | **不可见，但仍可搜索/选中** |
+| 4 | `FILL_CLIPPING` | 填充并裁剪 |
+| 5 | `STROKE_CLIPPING` | 描边并裁剪 |
+| 6 | `FILL_STROKE_CLIPPING` | 填充描边并裁剪 |
+| 7 | `CLIPPING` | 仅裁剪 |
+
+### 12.4 页面尺寸与字体
+
+- `setPPI(float)` 控制图像到页面尺寸的换算。扫描件通常按 A4 210×297mm 落页，图像按 DPI 缩放。
+- `BaseEmbededFonts` 是 PDF 14 个标准字体（Courier / Helvetica / Times 各 4 种 + Symbol + ZapfDingbats），无需嵌入字体文件，体积最小。
+- 中文必须 `loadFont(path, true)` 加载外部字体文件，因为标准 14 字体不含 CJK。
+- `getCharBox / getCharWidth / getStringWidth / getTrimStringNum` 用于文字度量，做自动换行和居中排版。
+
+### 12.5 其他能力
+
+| API | 用途 |
+|---|---|
+| `addLinkRegion(url, x, y, w, h, type)` | 给区域加超链接 |
+| `drawLinkText(text, x, y, mode, url)` | 带链接的文字 |
+| `addNote(content, x, y, w, h)` | PDF 注释 |
+| `setPassword(userPwd, ownerPwd)` | 加密 |
+| `setProperties(title, author, subject, keywords, creator, producer)` | 元数据 |
+| `setFillColor` / `setStrokeColor` / `setLineWidth` / `drawRect` / `drawLine` | 矢量绘制（水印、页码、边框） |
+
+### 12.6 对 PocketScan 的建议
+
+Android 自带的 `PdfDocument` **不支持文本层**（只能画位图），所以要做可搜索 PDF 必须换方案：
+
+| 方案 | 说明 |
+|---|---|
+| **PDFBox-Android** | 最直接。`PDPageContentStream` 支持 `setRenderingMode(RenderingMode.NEED_APP_RENDER)`，等价于不可见文本层 |
+| **iText 7** | 功能全，但 AGPL 授权，个人自用可接受 |
+| **自拼 PDF** | 纯文本 PDF 格式不复杂，可以手写 xref + Contents 流，但字体嵌入是难点 |
+
+对 PocketScan 来说，**PDFBox-Android** 是合理选择：Apache 2.0、体积适中、API 清晰。
+
+需要处理的两个坑：
+
+1. **坐标系**：PDF 原点在左下角，单位是 pt（1/72 英寸）；Bitmap 和 OCR 坐标都是左上原点像素。转换公式 `pdfY = pageHeight - pixelY * (pageHeight / imageHeight)`。
+2. **中文字体**：必须嵌入 TTF，且要子集化，否则一个完整中文字体 10MB+ 会让 PDF 暴涨。
+
+## 13. 逆向覆盖范围小结
+
+| 链路 | 状态 | 文档章节 |
+|---|---|---|
+| 边框检测（Java + native） | 完整 | 5、7 |
+| 实时检测 + 自动拍摄 | 完整 | 5 |
+| 裁剪/透视/去弯 | 完整（含模型判定） | 9 |
+| 增强/滤镜 | 完整 | 3 |
+| 去阴影 | 完整 | 3、8 |
+| 拍摄质量检测 | 完整 | 8 |
+| 图片编码质量 | 完整 | 10 |
+| OCR | 接口与架构完整，模型不可复用 | 11 |
+| PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,6 +36,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -55,6 +57,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.pocketscan.core.data.DocumentRepository
 import com.example.pocketscan.core.imaging.AutoCropCache
 import com.example.pocketscan.core.imaging.DocumentEdgeDetector
+import com.example.pocketscan.core.imaging.QualityChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -95,6 +98,38 @@ fun CaptureScreen(
 
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var isSaving by remember { mutableStateOf(false) }
+    var pendingBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var pendingIssue by remember { mutableStateOf<QualityChecker.Issue?>(null) }
+
+    val saveCapture: (Bitmap) -> Unit = { rotated ->
+        isSaving = true
+        scope.launch {
+            runCatching {
+                val targetDocumentId = if (documentId > 0) {
+                    documentId
+                } else {
+                    repository.createDocument(defaultTitle())
+                }
+                val pageId = repository.addPage(targetDocumentId, rotated)
+                // 自动检测文档四角，交给编辑页作为初始裁剪框
+                runCatching {
+                    val corners = withContext(Dispatchers.Default) {
+                        DocumentEdgeDetector.detect(rotated)
+                    }
+                    if (corners != null && corners.size == 4) {
+                        AutoCropCache.put(pageId, corners)
+                    }
+                }
+                targetDocumentId to pageId
+            }.onSuccess { (savedDocumentId, pageId) ->
+                isSaving = false
+                onCaptured(savedDocumentId, pageId)
+            }.onFailure { error ->
+                isSaving = false
+                snackbar.showSnackbar(error.message ?: "拍摄失败")
+            }
+        }
+    }
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -162,28 +197,17 @@ fun CaptureScreen(
                                     scope.launch {
                                         runCatching {
                                             val rotated = rotateBitmap(bitmap, rotation)
-                                            val targetDocumentId = if (documentId > 0) {
-                                                documentId
+                                            // 画质检查：命中模糊/反光时不直接保存，先问用户
+                                            val issue = withContext(Dispatchers.Default) {
+                                                QualityChecker.check(rotated)
+                                            }
+                                            if (issue == null) {
+                                                saveCapture(rotated)
                                             } else {
-                                                repository.createDocument(defaultTitle())
+                                                isSaving = false
+                                                pendingBitmap = rotated
+                                                pendingIssue = issue
                                             }
-                                            val pageId = repository.addPage(
-                                                targetDocumentId,
-                                                rotated
-                                            )
-                                            // 自动检测文档四角，交给编辑页作为初始裁剪框
-                                            runCatching {
-                                                val corners = withContext(Dispatchers.Default) {
-                                                    DocumentEdgeDetector.detect(rotated)
-                                                }
-                                                if (corners != null && corners.size == 4) {
-                                                    AutoCropCache.put(pageId, corners)
-                                                }
-                                            }
-                                            targetDocumentId to pageId
-                                        }.onSuccess { (savedDocumentId, pageId) ->
-                                            isSaving = false
-                                            onCaptured(savedDocumentId, pageId)
                                         }.onFailure { error ->
                                             isSaving = false
                                             snackbar.showSnackbar(error.message ?: "拍摄失败")
@@ -215,6 +239,38 @@ fun CaptureScreen(
                     } else {
                         Text("拍摄")
                     }
+                }
+
+                val issue = pendingIssue
+                val pending = pendingBitmap
+                if (issue != null && pending != null) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            pending.recycle()
+                            pendingBitmap = null
+                            pendingIssue = null
+                        },
+                        title = { Text("画质提示") },
+                        text = { Text(issue.message) },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                pendingBitmap = null
+                                pendingIssue = null
+                                saveCapture(pending)
+                            }) {
+                                Text("继续使用")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                pending.recycle()
+                                pendingBitmap = null
+                                pendingIssue = null
+                            }) {
+                                Text("重拍")
+                            }
+                        }
+                    )
                 }
             }
         }

@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.pocketscan.core.data.DocumentRepository
 import com.example.pocketscan.core.imaging.AutoCropCache
+import com.example.pocketscan.core.imaging.CurveRectifier
 import com.example.pocketscan.core.imaging.DocumentEdgeDetector
 import com.example.pocketscan.core.imaging.ShadowRemover
 import com.example.pocketscan.core.model.PageFilter
@@ -358,7 +359,10 @@ private fun renderCropped(
         matrix,
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     )
-    return applyFilter(output, filter)
+    // 透视矫正后把弯曲的左右边缘拉直
+    val rectified = CurveRectifier.rectify(output)
+    if (rectified !== output) output.recycle()
+    return applyFilter(rectified, filter)
 }
 
 /**

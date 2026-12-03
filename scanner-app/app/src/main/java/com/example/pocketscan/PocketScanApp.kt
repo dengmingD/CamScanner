@@ -17,7 +17,7 @@ class PocketScanApp : Application() {
             applicationContext,
             AppDatabase::class.java,
             "pocketscan.db"
-        ).build()
+        ).addMigrations(AppDatabase.MIGRATION_1_2).build()
         repository = DocumentRepository(
             dao = database.documentDao(),
             imageStore = ImageStore(applicationContext),

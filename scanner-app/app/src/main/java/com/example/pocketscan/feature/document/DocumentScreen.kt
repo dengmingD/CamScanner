@@ -112,13 +112,23 @@ fun DocumentScreen(
                                 val text = withContext(Dispatchers.Default) {
                                     buildString {
                                         pages.forEachIndexed { index, page ->
-                                            val bitmap = repository.loadPageBitmap(page.id)
-                                                ?: return@forEachIndexed
-                                            val lines = OcrEngine.recognize(context, bitmap)
-                                            bitmap.recycle()
+                                            // 有缓存直接复用，避免每次重跑识别
+                                            val content = if (page.ocrText.isNotBlank()) {
+                                                page.ocrText
+                                            } else {
+                                                val bitmap = repository.loadPageBitmap(page.id)
+                                                    ?: return@forEachIndexed
+                                                val lines = OcrEngine.recognize(context, bitmap)
+                                                bitmap.recycle()
+                                                val recognized = lines.joinToString("\n") { it.text }
+                                                if (recognized.isNotBlank()) {
+                                                    repository.updatePageOcr(page.id, recognized)
+                                                }
+                                                recognized
+                                            }
                                             if (isNotEmpty()) append("\n\n")
                                             if (pages.size > 1) append("— 第 ${index + 1} 页 —\n")
-                                            append(lines.joinToString("\n") { it.text })
+                                            append(content)
                                         }
                                     }
                                 }

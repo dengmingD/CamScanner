@@ -70,7 +70,7 @@ class DocumentRepository(
         val page = dao.getPage(pageId) ?: return@withContext
         val oldPath = page.imagePath
         val newPath = imageStore.savePage(bitmap)
-        dao.updatePage(page.copy(imagePath = newPath, filter = filter.name))
+        dao.updatePage(page.copy(imagePath = newPath, filter = filter.name, ocrText = ""))
         dao.touchDocument(page.documentId, System.currentTimeMillis())
         imageStore.deletePage(oldPath)
     }
@@ -79,6 +79,12 @@ class DocumentRepository(
         val page = dao.getPage(pageId) ?: return@withContext
         dao.updatePage(page.copy(filter = filter.name))
         dao.touchDocument(page.documentId, System.currentTimeMillis())
+    }
+
+    /** 保存 OCR 结果，避免重复识别。 */
+    suspend fun updatePageOcr(pageId: Long, text: String): Unit = withContext(Dispatchers.IO) {
+        val page = dao.getPage(pageId) ?: return@withContext
+        dao.updatePage(page.copy(ocrText = text))
     }
 
     suspend fun deletePage(pageId: Long): Unit = withContext(Dispatchers.IO) {
@@ -113,6 +119,7 @@ class DocumentRepository(
         documentId = documentId,
         imagePath = imagePath,
         orderIndex = orderIndex,
-        filter = runCatching { PageFilter.valueOf(filter) }.getOrDefault(PageFilter.ORIGINAL)
+        filter = runCatching { PageFilter.valueOf(filter) }.getOrDefault(PageFilter.ORIGINAL),
+        ocrText = ocrText
     )
 }

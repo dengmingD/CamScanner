@@ -14,6 +14,8 @@ import androidx.room.Relation
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Entity(tableName = "documents")
 data class DocumentEntity(
@@ -40,7 +42,9 @@ data class PageEntity(
     val documentId: Long,
     val imagePath: String,
     val orderIndex: Int,
-    val filter: String = "ORIGINAL"
+    val filter: String = "ORIGINAL",
+    /** OCR 识别结果缓存，图片变更时清空。 */
+    val ocrText: String = ""
 )
 
 data class DocumentWithPages(
@@ -96,9 +100,18 @@ interface DocumentDao {
 
 @Database(
     entities = [DocumentEntity::class, PageEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun documentDao(): DocumentDao
+
+    companion object {
+        /** v1 → v2：页面表新增 OCR 文本缓存列。 */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pages ADD COLUMN ocrText TEXT NOT NULL DEFAULT ''")
+            }
+        }
+    }
 }

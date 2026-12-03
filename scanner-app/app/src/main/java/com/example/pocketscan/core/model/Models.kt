@@ -12,7 +12,8 @@ data class ScanPage(
     val documentId: Long,
     val imagePath: String,
     val orderIndex: Int,
-    val filter: PageFilter
+    val filter: PageFilter,
+    val ocrText: String = ""
 )
 
 data class ScanDocument(

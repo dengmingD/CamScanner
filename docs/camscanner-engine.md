@@ -1225,7 +1225,85 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 实测合成白板图（带渐变和右上角反光）：均值 `216.7 → 247.3`，纯白占比 `13.05% → 96.5%`，深色笔迹占比 `2.01% → 2.99%`，反光被抹平且文字保留；
 - 局限：没有做笔迹的形态学连接，细线条可能断；黑板只做整体反色，不做黑白版式区分。
 
-## 20. 逆向覆盖范围小结
+## 20. PDF 导入 / 读取
+
+### 20.1 库与初始化
+
+- JNI 层：`libpdfium.so` + `libpdfium_jni.so` + `libjbig2enc.so`；
+- `PDFium.InitLibrary(context, authKey, fontDir)` 是**引用计数**式初始化，必须有授权 key；未授权返回 `FPDF_NO_AUTH=100`；
+- 打开：`LoadDocument(path, pwd)` / `LoadMemDocument(byte[], pwd)`，密码错误返回 `FPDF_ERR_PASSWORD=4`；
+- 错误码：`1` 未知、`2` 文件、`3` 格式、`4` 密码、`5` 安全、`6` 页面。
+
+### 20.2 页面渲染
+
+| API | 说明 |
+|---|---|
+| `GetPageCount(doc)` | 页数 |
+| `GetPageSize(doc, page, -1, double[2])` | 页面尺寸（pt） |
+| `GetPageRotation(doc, page)` | 旋转角 |
+| `RenderPageJBitmap(doc, page, bitmap, ...)` | 渲染到 Bitmap，可指定矩形和是否渲染注记 |
+| `RenderPageJpeg(doc, page, ...)` | 直接输出 JPEG byte[] |
+
+导入时逐页渲染并保存为 **JPEG 质量 85**，缩略图只渲染第 0 页；拍摄页导入有页数上限提示（默认 20 页）。
+
+### 20.3 文本与检索
+
+- `GetPageTextCount` + `TextInPage(doc, page, ArrayList<CharItem>)`：拿到字符级坐标（`left/top/right/bottom`、`pageNum`、`index`）；
+- `SelectText(doc, page, start, end, list)`：按字符区间取文本；
+- `SearchText(doc, keyword, page, callback)`：全文搜索并回传命中矩形；
+- `TextAtPos` / `TextAtRegion`：点选、框选取词；
+- 这一套是"可搜索 PDF、选中复制、点词翻译"的基础。
+
+### 20.4 编辑能力（API 层）
+
+| 类别 | API |
+|---|---|
+| 页面 | `AddPage`、`DeletePage(s)`、`ImportPages`、`AdvancedImportPages`（带旋转）、`ArrangePages`、`RotatePages`、`SortPages` |
+| 注记 | `CreateAnnotation`（高亮/下划线/删除线/墨迹/线/形状/文本框/链接/图章/水印/遮盖）、`DeleteAnnot`、`UpdateAnnotPos/Content`、`SetAnnotBorderStyle/FillColor` |
+| 内容 | `InsertImage/Bitmap/ImageStamp/ImageWatermark`、`InsertText/TextStamp`、`InsertLine`、`InsertLinkRect`、`WriteTextLine` |
+| 水印 | `InsertWatermark`；`CheckCSTextWatermark` / `RemoveTextWatermark` 检测并去除自家文字水印 |
+| 文档 | `Get/SetMetaInfo`、`SetPassword`、`SaveAs`、`SaveTo(OutputStream)` |
+| 瘦身 | `ShrinkPDF(quality=LOW/MEDIUM/NORMAL/HIGH, callback)` |
+| 其他 | `GetSignatures`、`GetOutlines`（书签）、`GetPageUrlLinks`、附件与表单相关注记 |
+
+### 20.5 导入业务流程
+
+```
+选择 PDF → 页数超限提示 → 密码弹窗 → LocalPdfImportProcessor
+   → 逐页渲染 JPEG(85) → 建文档(createDoc) → 页面入库
+```
+
+- 支持一次导入多个 PDF，也支持 Office 文档（`OfficeDocData` 走图片列表）；
+- 失败文案区分 `import_not_pdf`、密码错误、上传失败；
+- 渲染被 `PdfImportRenderGuard` / `PdfiumGovernanceStageControl` 包了一层，用于并发和崩溃治理。
+
+### 20.6 对 PocketScan 的建议
+
+- **不要复用 PDFium 包装**：需要授权 key，soname 和依赖都是自家的，移植成本高于收益；
+- 用系统 `android.graphics.pdf.PdfRenderer`（minSdk 26 正好支持）：
+  1. 导入：`PdfRenderer` 逐页 `render` 到 Bitmap → `repository.addPage`，页数上限 20；
+  2. 密码 PDF：`PdfRenderer` 不支持加密，需要 PDFBox-Android；第一版可以先提示不支持；
+  3. 文本层：PDFBox `PDFTextStripper` 提取文本写入 `page.ocrText`，直接复用现有搜索/复制/智能标题；
+  4. 缩略图只渲染第 0 页。
+- 提醒用户：导入的 PDF 再导出时会变成"图片版 PDF"，原始矢量文字会丢失；若要保留，应直接复制原文件而不是重建。
+
+### 20.7 PocketScan 的实现
+
+首页右上角新增"导入 PDF"，用系统 `PdfRenderer` 逐页渲染：
+
+| 环节 | 做法 |
+|---|---|
+| 选择文件 | `ActivityResultContracts.GetContent()` + `application/pdf`（`OpenDocument` 在 MIUI 选择器上会返回取消） |
+| 打开 | `contentResolver.openFileDescriptor(uri, "r")` → `PdfRenderer` |
+| 渲染 | 每页按 2 倍尺寸（约 144dpi）渲染到 Bitmap，白底 |
+| 入库 | 新建文档（文件名去 `.pdf`），逐页 `repository.addPage` |
+| 限制 | 最多 20 页，超出只导入前 20 页并提示；加密 PDF 给出"暂不支持" |
+
+- 代码：[PdfImporter.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/pdf/PdfImporter.kt)；
+- 真机验证：2 页测试 PDF 导入后生成"pocketscan_test"文档，页面尺寸 1190×1682，列表正常显示；
+- 局限：不支持加密 PDF；导入后再导出会变成图片版 PDF，不保留原矢量文字。
+
+## 21. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -1245,3 +1323,4 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | 白板 / 书写垫 | 书写垫背景替换依赖 native；PocketScan 已实现白板滤镜 | 19 |
 | OCR | 接口与架构完整，模型不可复用 | 11 |
 | PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |
+| PDF 导入 / 读取 | API 完整但需授权 key；PocketScan 已用 PdfRenderer 实现导入 | 20 |

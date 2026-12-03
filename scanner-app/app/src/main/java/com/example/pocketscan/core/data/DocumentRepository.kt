@@ -87,6 +87,12 @@ class DocumentRepository(
         dao.updatePage(page.copy(ocrText = text))
     }
 
+    /** 按 OCR 内容更新文档标题。 */
+    suspend fun updateDocumentTitle(documentId: Long, title: String): Unit =
+        withContext(Dispatchers.IO) {
+            dao.updateDocument(documentId, title, System.currentTimeMillis())
+        }
+
     suspend fun deletePage(pageId: Long): Unit = withContext(Dispatchers.IO) {
         val page = dao.getPage(pageId) ?: return@withContext
         dao.deletePage(page)

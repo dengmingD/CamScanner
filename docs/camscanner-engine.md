@@ -965,7 +965,126 @@ decode
 
 `capture/certificatephoto` 是“证件照”功能（一寸/二寸、背景替换、规格裁剪），与证件扫描不是同一套链路，需要人脸关键点和抠图，暂不复刻。
 
-## 17. 逆向覆盖范围小结
+## 17. 页面场景分类与智能命名
+
+### 17.1 两套分类体系
+
+| 体系 | native 入口 | 输出 |
+|---|---|---|
+| 旧版 SceneClassify | `initSceneClassify(cpu)` + `getSceneClassify*` | 单个 `resId`（0~28） |
+| 新版 Taxonomy | `initTaxonomy(modelDir, cpu, labelPath)` + `getTaxonomyClassify*(..., OcrLine 列表, ...)` | `SceneResult{id, score}` 列表 |
+| 新版 Multimodal | `initMultimodalClassify(modelDir, cpu)` + `getNewMultimodalClassify*` | 图 + OCR 行联合分类 |
+
+旧版只给一个结果码；新版给候选列表和分数，由 Java 层取 top1。Taxonomy 需要显式传模型目录和标签文件，说明它是按需下载的资源包。
+
+### 17.2 旧体系 resId 与标签（0~28）
+
+| resId | 标签 | resId | 标签 |
+|---:|---|---:|---|
+| 0 | 身份证 | 15 | 表格 |
+| 1 | 银行卡 | 16 | 条码 |
+| 2 | 营业执照 | 17 | 人像 |
+| 3 | 护照 | 18 | 二维码 |
+| 4 | 驾驶证 | 19 | 作业 |
+| 5 | 行驶证 | 20 | 背景 |
+| 6 | 社保卡 | 21 | 其他 |
+| 7 | 不动产（隐藏） | 22 | 通用票据 |
+| 8 | 户口本 | 23 | 货运单 |
+| 9 | 医疗发票 | 24 | 采购单 |
+| 10 | 银行票据 | 25 | 保险单 |
+| 11 | 火车票 | 26 | 红头文件 |
+| 12 | 飞机行程单 | 27 | 法律文件 |
+| 13 | 试卷 | 28 | 病历 |
+| 14 | 合同（隐藏） | | |
+
+- 错误码：`-1000` 失败、`-998` 无需分类、`-999` 等待中；
+- `7` 不动产和 `14` 合同在标签展示时被过滤（`HIDE_TAG_LIST`）。
+
+### 17.3 新体系 50 类（EngineDocumentFeature）
+
+| id | value | 标签 | id | value | 标签 |
+|---:|---|---|---:|---|---|
+| 0 | contract | 合同 | 26 | handwritten | 手写 |
+| 1 | invoice | 发票 | 27 | bank_statement | 银行流水 |
+| 2 | certificate | 证件 | 28 | copies | 复印件 |
+| 3 | picture | 图片 | 29 | color_copies | 彩印件 |
+| 4 | red_headed_file | 红头文件 | 30 | teacher_certificate | 教师资格证 |
+| 5 | cargo_document | 货物单据 | 31 | transaction_doc | 交易单据 |
+| 6 | test_paper_write | 试卷作业带手写 | 32 | writing_doc | 作文 |
+| 7 | test_paper | 试卷作业 | 33 | homework_answer | 作业/练习作答 |
+| 8 | table | 含表格 | 34 | study_material | 学习资料 |
+| 9 | non_local_language | 含非本地语言 | 35 | reference_answer | 参考答案 |
+| 10 | id_card | 身份证 | 36 | answer_sheet | 答题纸 |
+| 11 | bank_card | 银行卡 | 37 | photo | 照片 |
+| 12 | business_licence | 营业执照 | 38 | idphoto | 证件照 |
+| 13 | passport | 护照 | 39 | painting | 绘画 |
+| 14 | driver_licence | 驾驶证 | 40 | delivery | 快递单 |
+| 15 | car_licence | 行驶证 | 41 | cv | 简历 |
+| 16 | social_security | 社保卡 | 50 | lawsuit | 起诉状 |
+| 17 | property_ownership_cert | 房产证 | 101 | receipt | 海外小票 |
+| 18 | residence_booklet | 户口本 | 102 | oversea_exercises | 海外习题 |
+| 19 | undergraduate_diploma | 毕业证 | -1 | unknown | 未识别 |
+| 20 | degree_certificate | 学位证 | | | |
+| 21 | student_id_card | 学生证 | | | |
+| 22 | cet_certificate | 四六级证书 | | | |
+| 23 | marriage_certificate | 结婚证 | | | |
+| 24 | divorce_certificate | 离婚证 | | | |
+| 25 | formula | 公式 | | | |
+
+### 17.4 调用链与用途
+
+```
+拍照落盘 → ImageProgressClient.classifyImage
+          → PageSceneUtil.tryClassify → ScannerUtils.getPageScene
+          → OctopusClassifier（旧 SceneClassify）
+
+OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
+        → OcrRenameManager → OctopusClassifier.getNameProposal(OCR 行, resId, docSyncId)
+        → 写 ocr_title_local / ocr_title_cloud
+```
+
+- **智能命名完全在 native**：Java 只负责把 OCR 行和 resId 传进去，标题生成逻辑不可见；
+- **文档归类**：`getDocTypeByRes(resId)` 与 `getDocTypeByTaxonomyEngine(engineId)` 把分类结果映射成内部文档类型 id；
+- **触发条件**：`PageSceneUtil.needDetect()`，与文件夹/页面列表的使用情况有关，不是每页都跑；
+- OCR 行结构 `OctopusClassifier.OcrLine`：`text`、`score`、`poly`、`char_poly`、`angle`、`char_height`、`pos`，比本项目现在的 `OcrLine(text, confidence)` 多出坐标和角度。
+
+### 17.5 同一个 so 里的其他分类器
+
+| API | 用途 |
+|---|---|
+| `documentRadarPath/Ptr/Bitmap` | 判断画面是否文档（返回 float） |
+| `getClarityClassify*` | 清晰/模糊分类 |
+| `getMoireClassify*` | 摩尔纹分类 |
+| `detectInvoicePtr/Path/FrameBorder` | 发票边框检测 |
+| `getNameProposal` | 智能标题建议 |
+
+### 17.6 对 PocketScan 的建议
+
+不引入模型，先用 OCR 结果做轻量规则：
+
+1. **智能标题**：取第一行有效文本（≥4 字、不是纯数字/日期），截断到 20 字；失败回退"扫描 时间"；
+2. **类型提示**：关键词（发票、合同、身份证、病历、试卷、简历…）+ 版面特征（横竖线密度判表格、文字行数判文档、颜色数判 PPT）；
+3. **默认滤镜建议**：表格/试卷 → 黑白，证件 → 原图，票据 → 魔法增强；
+4. 现有 `ocrText` 持久化已经能提供输入，命名放在识别完成后执行，并允许用户改名；
+5. 如果以后要更准，可以按 `initTaxonomy` 的方式接入分类 ONNX（模型 + 标签文件），接口形态与现有 `OcrEngine` 一致。
+
+### 17.7 PocketScan 的实现
+
+落地在 [SmartTitle.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/ocr/SmartTitle.kt)，识别完成后自动执行，只在标题还是自动生成的"扫描 …"时覆盖：
+
+| 规则 | 说明 |
+|---|---|
+| 行清洗 | 去掉序号/项目符号，合并空白；跳过页码、纯日期、纯数字、`1.` 开头的条目 |
+| 候选条件 | 至少 2 个汉字、长度 4~40；优先前 20 行里 ≤20 字的行 |
+| 版式词过滤 | 命中"考生须知/注意事项/正确填涂/单选题/考号/姓名/密封线"等直接跳过 |
+| 类型前缀 | 前 10 行出现"发票/合同/简历/病历/试卷…"且标题本身不含该词时，加"类型 · "前缀 |
+| 兜底 | 没有可信候选就不改名，保留"扫描 时间" |
+
+- 实测：合成一张"设备采购合同"的图片，识别后文档标题自动变为"设备采购合同"；
+- 答题卡类页面会命中"考生须知/正确填涂/考号"等版式词而放弃改名，不再出现之前误取水印"O樂O"的情况；
+- 局限：没有版面模型，表单类文档可能找不到理想标题；目前也没有手动改名入口。
+
+## 18. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -980,5 +1099,6 @@ decode
 | 长图拼接（LargeScan） | 采样/调用链完整；PocketScan 已实现简化版 | 14 |
 | 文档方向检测 | 调用链与开关完整；PocketScan 已用 OCR 打分实现 | 15 |
 | 证件扫描模式 | 采集链与拼版模板完整；PocketScan 已实现身份证版 | 16 |
+| 页面场景分类 | 两套体系与 50 类标签完整；PocketScan 已实现 OCR 智能标题 | 17 |
 | OCR | 接口与架构完整，模型不可复用 | 11 |
 | PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |

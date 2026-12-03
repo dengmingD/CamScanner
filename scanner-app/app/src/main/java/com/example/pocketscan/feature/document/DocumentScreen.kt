@@ -69,6 +69,7 @@ import com.example.pocketscan.core.imaging.LongImageStitcher
 import com.example.pocketscan.core.imaging.OrientationCorrector
 import com.example.pocketscan.core.model.ScanPage
 import com.example.pocketscan.core.ocr.OcrEngine
+import com.example.pocketscan.core.ocr.SmartTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -245,6 +246,14 @@ fun DocumentScreen(
                                 if (text.isBlank()) {
                                     snackbar.showSnackbar("未识别到文字")
                                 } else {
+                                    val currentTitle = document?.title.orEmpty()
+                                    if (currentTitle.startsWith("扫描 ")) {
+                                        val suggestion = SmartTitle.fromOcrText(text)
+                                        if (suggestion != null && suggestion != currentTitle) {
+                                            repository.updateDocumentTitle(documentId, suggestion)
+                                            snackbar.showSnackbar("已重命名为「$suggestion」")
+                                        }
+                                    }
                                     ocrResult = text
                                 }
                             }

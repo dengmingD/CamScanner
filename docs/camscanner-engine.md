@@ -693,7 +693,183 @@ return level != 2 && (level == 3 || AppConfigJsonUtils.enhance_with_sharpen == 1
 - 与 [ShadowRemover.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/imaging/ShadowRemover.kt) 保持独立，对应 CamScanner "增强"与"去阴影"两个入口；
 - 编辑器预览仍用 ColorMatrix 近似，真正处理在保存时执行。
 
-## 14. 逆向覆盖范围小结
+## 14. 长图拼接（LargeScan）
+
+### 14.1 产品形态
+
+不是"连拍多张再拼"，而是**连续录制**：相机预览帧持续送给拼接引擎，边录边挑清晰关键帧；结束录制后跳转 loading 页执行拼接，再进入裁剪/预览页保存为文档。
+
+```
+预览 YUV 帧 → 清晰关键帧筛选（落盘 jpg）→ 拼接 → 旋转/裁剪 → 保存文档
+```
+
+- 默认最长录制 30 秒（云端 `max_scan_time` 可调），到时自动停止；
+- 关键帧上限按预览宽度计算：≤1920px 为 35，≥3840px 为 25，中间线性插值（云端 `fps_cap_1080p` / `fps_cap_4k`），主要展示在"关键帧 X/上限"；
+- 录制结束后引擎所有权移交给 `LargeScanStitchLoadingActivity`，拼接过程可取消。
+
+### 14.2 Java 侧采样与调用时序
+
+核心在 `LargeScanEngineImpl`，所有帧在独立线程 `LargeScanEngineThread` 串行处理：
+
+| 步骤 | 调用 |
+|---|---|
+| 初始化 | `CreateImageStitchStateV2()` 得到 state |
+| 记录起始帧 | `initKeyFrameExtractorStateV2(state, yuv, w, h, 0.7, outDxDy)` |
+| 挑关键帧 | `extractclearKeyFrameV2(state, yuv, w, h, outDxDy, path) >= 1` 采信 |
+| 关键帧落盘 | `temp_frame_%03d_extract_WxH_dx_dy.jpg`，JPEG 质量 90 |
+| 最后一帧 | `saveLastFrameV2(...)` → `temp_last_frame.jpg` |
+| 开始拼接 | `CreateCancelSessionV2()` 得到 session |
+| 执行拼接 | `StitchMultiImagesFileV2(state, session, 60, keyFrames[], outputPath)` |
+| 输出旋转 | `rotateAndScaleImageS` 按拍摄方向旋转，重编码质量 95，并清 EXIF orientation |
+| 取消 / 释放 | `CancelStitchSessionV2`、`ReleaseStitchSessionV2`、`ReleaseImageStitchStateV2` |
+
+- 输入帧是 CameraX 的 NV21（`YuvImage` type 17），关键帧由 native 判定"清晰 + 有足够位移"后才落盘；
+- 拼接结果码 `-5` 表示用户取消，Java 侧按取消分支处理；
+- `StitchMultiImagesFileV2` 的第三个参数 `60` 从签名无法确认语义（native 无参数名），结合关键帧量级更可能是质检阈值/最大帧数，暂不下结论。
+
+### 14.3 native 算法还原（ImageStitchSilverBullet）
+
+从 `libpagescanner.so` 的符号和字符串可以直接还原模块结构：
+
+- 源码路径：`imagestitchsilverbullet/src/MultiImages.cpp`、`ImageData.cpp`；
+- 版本串：`v0.1.2_dewarp_try_resize_imagestitch_crop_cancel_dewarp_bug`；
+- 基于自编译 OpenCV 3.4.16，含 stitching、xfeatures2d、SURF/SIFT/AKAZE/ORB/FAST。
+
+关键符号：
+
+| 符号 | 含义 |
+|---|---|
+| `MultiImages::extractImagesFeature` / `FeatureController::detect` | 多帧特征提取（FAST/ORB 系列） |
+| `FeatureDescriptor::getDistance` / `getHammingDistance` | 二进制描述子匹配，汉明距离 |
+| `compareFeaturePair` | 特征对筛选（ratio test） |
+| `findHomography`（Global / Local 两套） | 全局与局部单应估计 |
+| `APAP_Stitching::apap_project` | As-Projective-As-Possible 局部网格 warp |
+| `ImageStitching::solve` + `setWeightToAlignmentTerm` / `LocalSimilarity` / `GlobalSimilarity` | 全局对齐 + 局部相似度联合优化 |
+| `TextureMappingAffineTransform4SeamlessStitchInThread` | 纹理映射与无缝融合 |
+| `ExtractFeaturePointsInThread` / `...2nd...` / `...InLargeScaleImage` | 两轮特征提取 + 大图回退 |
+| `DewarpImageFrames` / `CropAndDewarpImage(New)` | 拼接前后的去弯与裁边 |
+| `image_stitch_silver_bullet::getBlurValue` | 关键帧清晰度评估 |
+| `calculateOverlap(double,double,double,double,int,int)` | 帧间重叠率计算 |
+| `check_stop` / `check_deadline` / `StitchTimeout` / `StitchCanceled` | 协作式取消与超时 |
+
+可读配置与日志：`global_homography_max_inliers_dist`、`local_homography_min_features_count`、`local_homogrpahy_max_inliers_dist`（二进制里原文拼写如此）、`overlap:`、`overlap_height:`、`Blur:`、`blurvalue:`、`timeout in Stitch():`。
+
+推断的拼接流水线：
+
+1. **关键帧门控**：清晰度（模糊值）+ 与上一关键帧的位移；
+2. **特征提取**：多尺度 FAST/ORB；
+3. **相邻匹配**：汉明距离 + ratio test，RANSAC 求局部单应；
+4. **全局对齐**：全局单应 + 旋转/焦距估计，抑制累计漂移；
+5. **局部优化**：APAP 网格 warp 抹平卷曲与透视残差；
+6. **融合**：多频段/羽化融合；
+7. **后处理**：去弯 + 裁边，得到规整长图。
+
+### 14.4 对 PocketScan 的落地建议
+
+- **不要试图搬 native**：拼接是 `libpagescanner.so` 内的 ImageStitchSilverBullet，依赖自编译 OpenCV 和参数调优，无法移植；
+- **可用的替代**：项目用的 OpenCV 4.14 AAR 里**没有** `org.opencv.stitching`，但有 `features2d`（ORB/SIFT/BFMatcher/FlannBasedMatcher）。可行路线是：
+  1. 两帧 ORB 特征 + `BFMatcher(NORM_HAMMING)` + `findHomography(RANSAC)`；
+  2. 左右或上下重叠区检测，按单应做 `warpPerspective` 后拼接到画布；
+  3. 重叠区做线性羽化，避免接缝；
+  4. 多帧按顺序增量拼接，失败帧直接跳过；
+- **录制方式要照搬**：边录边挑清晰帧，比"拍一张拼一张"体验好；关键帧筛选条件用拉普拉斯方差 + 画面位移；
+- **多帧拼接的坑**：累计漂移（每帧都对齐到上一帧会歪）、曝光差异（需要增益补偿）、运动模糊（必须靠清晰度门控）。
+
+### 14.5 PocketScan 的实现
+
+落地在 [LongImageStitcher.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/imaging/LongImageStitcher.kt)，入口是文档页右上角的"拼接长图"（页面数 ≥2 才可用），结果保存为新建文档"<标题> 长图"。
+
+| 环节 | 做法 |
+|---|---|
+| 特征匹配 | ORB 2000 特征 + `BFMatcher(NORM_HAMMING)` + ratio 0.75 |
+| 变换估计 | `findHomography(RANSAC, 3.0)`，只取平移量 |
+| 有效性校验 | 旋转 ≤4°、缩放 0.9~1.12、纵向位移在 3%~105% 图高之间 |
+| 重叠融合 | 纵向线性渐变，重叠顶部偏旧图、底部偏新图 |
+| 兜底 | 无重叠或匹配失败时直接纵向拼接；画布超过 6MP 也回退 |
+| 尺寸控制 | 统一缩放到宽 1200 再处理，避免大图 OOM |
+
+真机验证：取一张 1200×1600 页面，切成上下两个 1200×992、重叠 24% 的片段，拼接输出 1200×1600，无崩溃，并成功生成新文档。
+
+## 15. 文档方向检测（自动旋转）
+
+### 15.1 能力与开关
+
+| 开关 | 存储键 | 默认值 | 作用 |
+|---|---|---|---|
+| 方向检测总开关 | `key_detect_and_rotate`（多进程偏好） | `true` | 关闭后不再自动检测/旋转 |
+| 按文字方向旋转 | `KET_CLICK_ROTATE_BY_TEXT_DIRECTION` | `false` | 用户手动开关 |
+| 是否点过该开关 | `KET_IS_USER_CLICK_ROTATE_BY_TEXT_DIRECTION` | `false` | 没点过时用云端默认值 |
+| 云端配置 | `ocr_direction_6790.button_show/button_active` | - | 控制按钮是否展示、默认是否开启 |
+| 置信度阈值 | `ocr_direction_6790.threshold` | **0.7** | 传给 native 的方向判定阈值 |
+
+- 阈值入口 `DirectionDetectUtils.O8()`，云端没配就取 `0.7f`；
+- 调试包检测后会 Toast“检测到需旋转 X 度，置信度 0.7”。
+
+### 15.2 native 接口与返回码
+
+| API | 说明 |
+|---|---|
+| `PageScanner.initDocDirection(cpuCount)` | 初始化方向模型 |
+| `PageScanner.getDocDirectionPtr(ptr, sessionId, threshold)` | 对 imageStruct 检测 |
+| `PageScanner.getDocDirectionPath(str, sessionId, threshold)` | 对文件路径检测 |
+| `PageScanner.getDocDirectionBitmap(bitmap, sessionId, threshold)` | 对 Bitmap 检测 |
+| `PageScanner.releaseDocDirection(sessionId)` | 释放模型 |
+
+- 返回值 `0/1/2/3` 分别对应 `0°/90°/180°/270°`（`ScannerUtils.getRotation` 直接 `i * 90`），`-1` 表示失败或无法判断；
+- Java 层换算成实际旋转量用的是 `(720 - docRotation - exifRotation) % 360`，说明方向码不是直接可用的顺时针角度，需要取反后再叠加 EXIF；
+- 另有 `DocDirectionUtilKt` 的一套类型码：`ROTATE_TYPE_0=0`、`ROTATE_TYPE_90=3`、`ROTATE_TYPE_180=2`、`ROTATE_TYPE_270=1`、`ROTATE_TYPE_NO_TEXT=4`、错误 `-1`；`getRotateDegreeWithType` 的映射是 `1→270°、2→180°、3→90°`。这套代码在当前版本已被 stub 成恒返回 `-1`。
+
+### 15.3 处理时序
+
+`ImageProgressClient.executeProgress` 的顺序很关键：
+
+```
+decodeImage
+  ↓ checkDocDirection()          // 检测方向，算 txtDirectionDetectRotation
+  ↓ deBlurImage
+  ↓ rotateBeforeTrim()
+  ↓ 检测直边/曲线边框
+  ↓ rotateBorderAndRawImage()    // 旋转原图，同时旋转边框坐标
+  ↓ autoScale → trim → classify → deMoire → rotateImage → 增强/编码
+```
+
+- 方向检测放在**裁剪之前**：先把原图转正，后面的边框坐标才和内容一致；
+- `txtDirectionDetectRotation = (720 - docDirectionRotation - exifRotation) % 360`；
+- 真正旋转原图在 `rotateBorderAndRawImage`：同时把 `border` / `curveBorder` 坐标一起旋转；若 `cleanRawImageExif` 为 true，旋转量要加上 EXIF 角度，并在编码后清掉 EXIF orientation；
+- 后续还有一个 `detectRotation()`（`mEnableAutoFindRotation && PreferenceHelper.o0O0(0) != 0`），底层同样走 `DocDirectionUtilKt`，当前版本实际不生效。
+
+### 15.4 文本倾斜检测已停用
+
+- `AngleDetector.detectTextAngle` / `OrientationAngle` 在当前版本是 stub，恒返回 `-1`；
+- 画廊导入时 `ScannerUtils.findDefaultRect` 会先调用它，失败后回退到 `ImageUtil` 读取 EXIF 旋转；
+- 结论：这个版本只有 **90° 整数倍方向纠正**，没有任意倾斜角的纠偏。
+
+### 15.5 对 PocketScan 的建议
+
+- **别训练方向模型**，可以直接复用现有 PP-OCRv6：对 0°/90°/180°/270° 各跑一次检测+识别，按“有效文字行数 × 平均置信度”打分取最高；
+  - 成本约 2~3 秒/页（4 次 REC），适合保存前或用户手动触发；
+  - 优化：先用 DBNet 只看文字行面积与走向，把候选降到 2 个，再用 REC 确认；
+- **无文字页面不旋转**，避免纯图/照片被误判；
+- **旋转必须和裁剪坐标同步**：PocketScan 可以先旋转原图再进入编辑页，或在旋转后同步变换四角坐标；
+- 自动结果只做默认值，保留手动纠正入口。
+
+### 15.6 PocketScan 的实现
+
+入口是文档页右上角的"自动旋转"，逐页检测，只对方向不为 0 的页面写回：
+
+| 环节 | 做法 |
+|---|---|
+| 方向打分 | 对 0°/90°/180°/270° 各跑一次 PP-OCRv6，score = 有效字符数 × 置信度 |
+| 有效性 | 单行置信度 <0.3 不计分；最高分 <2 视为文字不足，不旋转 |
+| 旋转 | `Matrix.postRotate(degrees)` 顺时针旋转，生成新图 |
+| 保存 | `DocumentRepository.updatePageBitmap` 写回，旧图删除，OCR 缓存清空 |
+
+- 代码：[OrientationCorrector.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/imaging/OrientationCorrector.kt)；
+- 实测 1200×1600 页面 4 次识别约 2.4 秒；
+- 真机验证：把页面顺时针转 90°（1600×1200）后检测输出 `rotation=270`，保存后尺寸恢复 1200×1600；
+- 局限：纯图/无文字页面不旋转；耗时是单次识别的 4 倍，批量处理时用顶部进度圈提示。
+
+## 16. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -705,5 +881,7 @@ return level != 2 && (level == 3 || AppConfigJsonUtils.enhance_with_sharpen == 1
 | 页面场景分类 | 接口与调用链完整，模型不可复用 | 13.4 |
 | 拍摄质量检测 | 完整 | 8 |
 | 图片编码质量 | 完整 | 10 |
+| 长图拼接（LargeScan） | 采样/调用链完整；PocketScan 已实现简化版 | 14 |
+| 文档方向检测 | 调用链与开关完整；PocketScan 已用 OCR 打分实现 | 15 |
 | OCR | 接口与架构完整，模型不可复用 | 11 |
 | PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |

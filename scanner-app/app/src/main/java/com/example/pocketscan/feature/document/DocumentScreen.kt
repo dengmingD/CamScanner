@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import androidx.core.content.FileProvider
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,7 +29,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.ScreenRotation
 import androidx.compose.material.icons.outlined.TextSnippet
+import androidx.compose.material.icons.outlined.VerticalSplit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -62,6 +65,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.pocketscan.core.data.DocumentRepository
+import com.example.pocketscan.core.imaging.LongImageStitcher
+import com.example.pocketscan.core.imaging.OrientationCorrector
 import com.example.pocketscan.core.model.ScanPage
 import com.example.pocketscan.core.ocr.OcrEngine
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +89,8 @@ fun DocumentScreen(
     val snackbar = remember { SnackbarHostState() }
     var isExporting by remember { mutableStateOf(false) }
     var isRecognizing by remember { mutableStateOf(false) }
+    var isStitching by remember { mutableStateOf(false) }
+    var isRotating by remember { mutableStateOf(false) }
     var ocrResult by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
@@ -103,6 +110,108 @@ fun DocumentScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = {
+                            val pages = document?.pages ?: return@IconButton
+                            if (pages.isEmpty()) return@IconButton
+                            scope.launch {
+                                isRotating = true
+                                var changed = 0
+                                withContext(Dispatchers.Default) {
+                                    pages.forEach { page ->
+                                        val bitmap = repository.loadPageBitmap(page.id)
+                                            ?: return@forEach
+                                        try {
+                                            val rotation = OrientationCorrector.detectRotation(
+                                                context,
+                                                bitmap
+                                            )
+                                            if (rotation != 0) {
+                                                val rotated = OrientationCorrector.rotate(
+                                                    bitmap,
+                                                    rotation
+                                                )
+                                                try {
+                                                    repository.updatePageBitmap(
+                                                        page.id,
+                                                        rotated,
+                                                        page.filter
+                                                    )
+                                                    changed++
+                                                } finally {
+                                                    if (rotated !== bitmap) rotated.recycle()
+                                                }
+                                            }
+                                        } finally {
+                                            bitmap.recycle()
+                                        }
+                                    }
+                                }
+                                isRotating = false
+                                snackbar.showSnackbar(
+                                    if (changed > 0) "已纠正 $changed 页方向" else "页面方向已正确"
+                                )
+                            }
+                        },
+                        enabled = !isRotating && !isRecognizing && !isStitching &&
+                            !document?.pages.isNullOrEmpty()
+                    ) {
+                        if (isRotating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(Icons.Outlined.ScreenRotation, contentDescription = "自动旋转")
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            val pages = document?.pages ?: return@IconButton
+                            if (pages.size < 2) return@IconButton
+                            scope.launch {
+                                isStitching = true
+                                val stitched = withContext(Dispatchers.Default) {
+                                    val bitmaps = mutableListOf<Bitmap>()
+                                    try {
+                                        pages.forEach { page ->
+                                            repository.loadPageBitmap(page.id)?.let { bitmaps.add(it) }
+                                        }
+                                        if (bitmaps.size < 2) null else LongImageStitcher.stitch(bitmaps)
+                                    } finally {
+                                        bitmaps.forEach { it.recycle() }
+                                    }
+                                }
+                                if (stitched != null) {
+                                    runCatching {
+                                        val newId = repository.createDocument(
+                                            "${document?.title ?: "文档"} 长图"
+                                        )
+                                        repository.addPage(newId, stitched)
+                                    }.onSuccess {
+                                        snackbar.showSnackbar("已生成长图文档")
+                                    }.onFailure {
+                                        snackbar.showSnackbar(it.message ?: "保存长图失败")
+                                    }
+                                    stitched.recycle()
+                                } else {
+                                    snackbar.showSnackbar("可用页面不足，无法拼接")
+                                }
+                                isStitching = false
+                            }
+                        },
+                        enabled = !isStitching && !isRotating && !isRecognizing &&
+                            (document?.pages?.size ?: 0) >= 2
+                    ) {
+                        if (isStitching) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(Icons.Outlined.VerticalSplit, contentDescription = "拼接长图")
+                        }
+                    }
                     IconButton(
                         onClick = {
                             val pages = document?.pages ?: return@IconButton
@@ -140,7 +249,8 @@ fun DocumentScreen(
                                 }
                             }
                         },
-                        enabled = !isRecognizing && !document?.pages.isNullOrEmpty()
+                        enabled = !isRecognizing && !isRotating && !isStitching &&
+                            !document?.pages.isNullOrEmpty()
                     ) {
                         if (isRecognizing) {
                             CircularProgressIndicator(

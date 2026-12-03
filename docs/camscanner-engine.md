@@ -1345,9 +1345,23 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 真机验证：1200×1600 白页画一笔并保存，右下区域检测到深色像素（0.357%），页面尺寸不变；
 - 局限：签名位置固定右下角、不可拖动；只有清空没有撤销；签名不单独存档，只作用于当前保存。
 
-## 23. 发票 / 票据识别与报销导出
+### 21.5 PocketScan 的文字水印
 
-### 23.1 三种入口
+| 环节 | 做法 |
+|---|---|
+| 入口 | 编辑器顶栏"水印"按钮 |
+| 配置 | 文字（默认当天日期）、九宫格位置、透明度 10%~100%、字号 2%~12% 页宽、黑/灰/红/蓝、是否平铺 |
+| 合成 | `WatermarkStamper.stamp` 复制 ARGB 页面后绘制；平铺按"文字宽度 + 2 倍字号"横向、4 倍字号纵向重复 |
+| 顺序 | 先水印、后签名，再写库；保存后清除水印配置 |
+
+- 代码：[WatermarkDialog.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/feature/editor/WatermarkDialog.kt)、[WatermarkStamper.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/watermark/WatermarkStamper.kt)；
+- 真机验证：1200×1600 白页使用默认配置（居中、35% 不透明、5% 字号）保存后，页面中心区域深色像素 1.04%、整页 0.25%，肉眼仅见中部日期文字；页面尺寸不变；
+- 局限：位置只有九宫格、不支持旋转/拖动；水印只在保存时合成，不单独存档；由于 PDF/长图都基于页面图片，导出会自然带上水印；
+- 已知问题（本轮发现、未修）：空白页选择"去阴影"滤镜保存会在页面右侧产生一条黑色弧带，属于既有 DESHADOW 实现的问题，与水印无关。
+
+## 22. 发票 / 票据识别与报销导出
+
+### 22.1 三种入口
 
 | 入口 | 场景类 | 行为 |
 |---|---|---|
@@ -1358,7 +1372,7 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 发票与票据共用一套“结构化字段 + 导出”骨架，区别只在识别接口与默认字段；
 - 入口都带功能开关/权益判断（`IPOCheck`、`PurchaseSceneAdapter`），导出 Excel/PDF 属于会员能力。
 
-### 23.2 识别与导出接口
+### 22.2 识别与导出接口
 
 | 能力 | 请求 | 关键参数 | 说明 |
 |---|---|---|---|
@@ -1372,7 +1386,7 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 本地结果缓存：以图片 MD5 为键写入 `{cacheDir}/<md5>.json`，命中直接复用；重拍走 `force` 分支跳过缓存；
 - 并发：`concurrency_cfg.bill` / `concurrency_cfg.receipt`，缺省 3，用固定线程池并发识别多页。
 
-### 23.3 数据结构（`Bills`）
+### 22.3 数据结构（`Bills`）
 
 | 字段 | 含义 |
 |---|---|
@@ -1383,7 +1397,7 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | `originPath` / `savePath` | 原图路径 / 裁切后票据图路径 |
 | `isInvalid` | 无效票（字段全空时服务端也会回一条占位记录） |
 | `pageSyncId` | 关联页面，字段结果落盘文件名 `<pageSyncId>.data` |
-| `verifyData` | 查验结果（见 23.5） |
+| `verifyData` | 查验结果（见 22.5） |
 | `billsType` / `ret` / `category` / `currency` | 票据类型、返回码、消费分类、币种 |
 
 - `ret`：`0` 成功、`102` 识别失败（`isRecognizeError`）、`103` 次数用尽（`isFreeTimesUseUp` / `isDailyLimit`）；
@@ -1393,14 +1407,14 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 币种映射：`USD→$`、`EUR→€`、`GBP→£`、`JPY→Ұ`、`CNY→¥`、`AUD→A$`、其他空串；
 - 收据分类固定 9 项：`None`、`Gas`、`Restaurant`、`Supermarket`、`Transportation`、`Accommodation`、`Stores`、`Medical`、`Other`。
 
-### 23.4 多票据裁切
+### 22.4 多票据裁切
 
 - 一张照片可能包含多张票据，识别结果按 `bills_list` 逐张返回；
 - 每张票用 `image_scan.position`（8 个 int = 4 个点）和 `angle` 调 `ScannerUtils.trimImageFWithS(threadCtx, 原图, 输出, 四点, 角度)` 裁出独立票据图；
 - 裁切在识别线程池里紧接着识别完成执行，产出 `_invoice_temp_<uuid>.jpg`，随后作为页面图片入库；
 - 裁切失败（无 `image_scan`）时保留整张原图，字段仍可用。
 
-### 23.5 发票查验
+### 22.5 发票查验
 
 - 只对发票生效，额度来自用户属性 `CamScanner_Bills_Verify`；会员直接视为无限（`Integer.MAX_VALUE`）；
 - 查验前有 1.5s 的最小 loading 时长，避免结果闪一下；
@@ -1409,14 +1423,14 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
   - 识别字段会回填查验结果中的 `invoiceCode/invoiceNumber/invoiceDate`，并整体挂到 `Bills.verifyData`；
 - 查验失败/额度不足有独立弹窗（`InvoiceVerifyLimitDialog`、`InvoiceUtils.showVerifyFailDialog`）。
 
-### 23.6 编辑、存储与文档归属
+### 22.6 编辑、存储与文档归属
 
 - `Bills` 以 JSON 存在 `<pageSyncId>.data`，文件可能经过 `ISEncryptFile` 加密；读取时先判断再解密；
 - 详情页（`InvoiceDetailFragment` + `InvoiceDetailViewModel`）支持逐字段编辑、改币种/分类/备注、补拍、删除票据；
 - 保存时新建或复用“发票夹 <日期>”文档（`cs_618_invoice_folder`），把每张票据图作为页面插入，并刷新页数；
 - 票据字段与页面图片一一对应，删除票据会同步清理图片与 `.data`。
 
-### 23.7 导出
+### 22.7 导出
 
 | 类型 | 实现 | 说明 |
 |---|---|---|
@@ -1427,7 +1441,7 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 三种类型的埋点 key 分别为 `excel_pdf` / `pdf` / `image`；
 - 导出的 xlsx 由**服务端生成**，客户端只负责把响应流写入 `{cache}/<文档名>.xlsx`，再交给 office 预览（`ExportExcelFragment`）。
 
-### 23.8 对 PocketScan 的建议
+### 22.8 对 PocketScan 的建议
 
 - 识别本身是云端能力（含发票要素抽取、查验），本地无法复刻同等精度，不建议照搬；
 - 本地可做的最小闭环：
@@ -1437,7 +1451,7 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
   4. 一张图多票据时，复用现有边缘检测做手工裁切，而不是依赖 `image_scan` 四点；
 - 发票查验依赖税局/授权接口，跳过。
 
-### 23.9 PocketScan 的实现
+### 22.9 PocketScan 的实现
 
 | 环节 | 做法 |
 |---|---|
@@ -1451,7 +1465,106 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 真机验证：测试页 OCR 文本“永辉超市有限公司 / 2026年3月5日 / 合计 ¥20.50”自动填出 `2026-03-05`、`20.50`、`CNY`、`超市`；把金额改为 `21.80` 保存后 `receipts` 记录正确；导出 CSV 内容为 `1,2026-03-05,永辉超市有限公司,21.80,CNY,超市,`；
 - 局限：一页只对应一张票据；规则抽取对复杂排版不准，需人工校对；不做发票查验和 xlsx。
 
-## 24. 逆向覆盖范围小结
+## 23. 版面还原：图片转 Word / Excel / PPT
+
+### 23.1 三个入口
+
+| 模式 | 场景类 | 说明 |
+|---|---|---|
+| 转 Word | `capture/toword/DocToWordMultiCaptureScene` | 单张/批量、拍照/相册/PDF 导入 |
+| 转 Excel | `capture/excel/DocToExcelCaptureScene` | 入口文案 “Recognize Table”，无表格时提示重拍 |
+| 转 PPT | `capture/doc2ppt/DocToPPTCaptureScene` | 单张/批量，复用同一套 JSON 文档管线 |
+
+- 三者拍完都**不是**简单图片页，而是创建 `JSON_DOCX` / `JSON_XLSX` 类型文档（`DocProperty` 的 docType），随后进入 `JsonDocPreviewActivity`；
+- 页面在后台逐页上传云端做版面还原，结果以 JSON 落库（`ImageDao` 的 json 类型：Word=6、Excel=7），文档层有独立的工作状态；
+- 预览页支持编辑、重拍补页、删除页、AI 改写，最后再导出为 docx/xlsx/pdf 分享。
+
+### 23.2 图片 → JSON（`/image2json`）
+
+| 参数 | 值 / 含义 |
+|---|---|
+| `cs_ept_d` | 设备标识 |
+| `md5` | 图片文件 MD5（大写） |
+| `platform` | `android` |
+| `doc_mode` | `hybird` |
+| `canvas_size` | 图片字节数 |
+| `token` / `app_version` | 登录态、版本 |
+| `doc_id` / `page_id` / `page_num` | 文档 syncId、页面 syncId、页码 |
+| `immediate` / `image_fs_url` | 是否立即处理 / 是否返回图片地址 |
+| `premium` | 是否会员（1/0） |
+| `font_details` / `slice_draw` / `slice_image_url=1` | 字体细节、切片绘制、切片图地址 |
+| `handwrite_optimize=1` | 手写优化 |
+| `output_doc_type` | `word` / `excel` |
+| Excel 专有 | `keep_external_content=1`、`excel_perview_upgrade=1`、`excel_preview_6790` |
+| 引擎开关 | `doc_restore_engine_v2`、`doc_restore_word_v1_6`、`doc_restore_excel_v324`、`engine` |
+
+- 请求：`POST {CsHosts}/image2json`，header `x_request_id` 为小写 UUID，body 是图片文件；
+- 预处理：`ImageUtil.o0ooO(path, "word")` 先压缩；最长边 > 10000 或长短边比 > 8 直接跳过；
+- 去重：以 `sync:<pageSyncId>` 为键，重复任务直接跳过；图片缺失时先触发 `BackScanClient` 并最多等 60s；
+- 响应：`LrWordResponse.data.image_json`（版面 JSON）+ `api_args`；旧版单张接口为 `POST {CsHosts}/doc2json`；
+- Excel 判定：JSON 的 `segments` 里必须存在 `TABLE` 且 `rows_height`/`cols_width` 非空，否则状态置 3（“No table detected”）；普通失败置 2。
+
+### 23.3 JSON 版面结构
+
+| 层级 | 关键字段 |
+|---|---|
+| `LrImageJson` | `pages[]` |
+| `LrPageBean` | `page_size`、`page_margin`、`angle`、`orientation`、`background`/`background_url`、`header`/`footer`、`segments[]`、`doc_category`、`keep_external_content`、`json_version` |
+| `LrSegmentBean` | `type`（`TEXT`/`TABLE`/`IMAGE`/`COLUMNS`…）、`box_left/top/right/bottom`、`angle`、`paras[]`、`cells[]`、`rows_height`/`cols_width`、`row_num`/`col_num`、`color`/`format`/`justification`/`wrapping`、嵌套 `segments[]` |
+
+- `COLUMNS` 用来表达多栏版面，内部再嵌 `TABLE`/`TEXT`；
+- 编辑后的 JSON 会计算 `p_md5` 并回传（`UploadJsonFileCallable`，`sync_state=6`），实现多端同步；
+- 预览端用同一份 JSON 做 Word 流式排版 / Excel 网格渲染，PDF 导出也有本地 `PdfConvertImpl`。
+
+### 23.4 预览、编辑与导出
+
+- `JsonDocPreviewActivity` + `JsonWordDocPreviewFragment` / `JsonExcelDocPreviewFragment` 负责渲染与编辑；
+- 导出 `docx/xlsx/pdf` 走 `JsonDoc2OfficeConverter`：先 `LocalNewPreprocessor` 本地预处理 + `ServerSyncPreprocessor` 同步，再经 `IPOCheck` 权益校验调用云端转换；
+- Word/Excel 导出有次数与会员限制（`Pic2WordTimesChecker`、`RightsInterceptor`、`JsonDocPurchaseShareOpt`）；
+- 分享使用 `SharePic2WordFile` / `SharePdf`，与普通文档分享同一套面板。
+
+### 23.5 拍投影 PPT（另一种模式）
+
+- `capture/ppt/PPTCaptureSceneV2` + `PptManager` 是“拍屏幕上的 PPT”模式，与上面的“文档转 PPT”不是一回事；
+- `PPTCaptureV2MoireAnimHandler` 处理摩尔纹，`PPTCaptureV2RotationHelper` 自动摆正，`PPTCaptureV2FilterModeHelper` 切换屏幕/投影滤镜，`PPTScaleCallback` 约束缩放；
+- 目标是把投影画面拍成干净的一页，后续仍按普通图片页处理。
+
+### 23.6 对 PocketScan 的建议
+
+- 版面还原模型与 office 转换都在云端，本地不可复刻；可做“轻量结构化”：
+  1. PP-OCR 的每行结果已带四点坐标，按 `y` 聚类成段、按 `x` 缩进判断栏位，生成 HTML/纯文本流；
+  2. 导出 `.docx` 用最小 OOXML（document.xml 段落 + run），或直接分享 HTML/RTF；
+  3. 表格用 Hough/直线检测找框线，按行列切分单元格，导出 CSV（已有票据导出可复用）；
+  4. “拍 PPT”可复用现有去摩尔纹/透视能力，只做单页裁切增强，不做 PPT 生成。
+
+## 24. 拍照翻译
+
+### 24.1 Android 侧编排
+
+- 入口：`CaptureMode.TRANSLATE` + `capture/translate/FlutterTranslateNewCaptureScene`，单拍/连拍、相册、PDF 导入都支持；
+- 拍摄后：保存原图 → 多图裁剪/旋转（`MultiImageEdit`）→ 写入页面表 → 生成 `TranslateV3PageEntity`；
+- 批量结束调用 `FTransRouterManager.startTranslateHomePage`，打开 Flutter 路由 `/translate`，参数：
+
+| 参数 | 内容 |
+|---|---|
+| `data` | `TranslateV3PageEntity[]` 的 JSON |
+| `docId` / `sourceDocId` | 文档 id |
+| `isNewDoc` / `isFromCamera` / `isFromGalleryImport` / `isFromListFuncRec` | 来源标记 |
+| `from_lang` / `to_lang` | `Lang` JSON（key/name/nativeName） |
+| `from_part` | 入口埋点（`cs_scan`、`cs_ocr_result` 等） |
+
+- `TranslateV3PageEntity` 关键字段：`imageSyncId`、`imagePath`（显示用）、`rawPath`（原图）、`border`（四点裁剪）、`rotation`/`rawExifRotation`、`fontPath`（HanSansCN 字体缓存）、`oriLrData`/`transLrData`（原文/译文版面 JSON）、`transRenderData`（渲染片段）、`rlBgPath`（擦除原文后的底图）；
+- 语言对默认跟随界面语言（中文 → `zh-Hans`，否则 `en`），存在 `sp_cur_trans_from_lang` / `sp_cur_trans_to_lang`；
+- 翻译执行与译文重绘在 Flutter 侧（`libapp.so`）；Android 通过 `TranslateBackgroundPlugin` 同步删除页/刷新，`observePageDeleted` 处理页被删；
+- 配置 `translate_optimization_v2`：0 走旧链路（保存后轮询等待完成），≥1 走新链路直接进入结果页。
+
+### 24.2 对 PocketScan 的建议
+
+- 不自行实现翻译模型：用 ML Kit 离线翻译或在线翻译 API；
+- 最小闭环：OCR 段落 → 翻译 → 以“原文/译文对照列表”展示，支持复制，不做原位重绘；
+- 若要做“译文图片版”：按原文行框填白后用译文重绘，字体与排版只能近似，收益低、成本高，建议后置。
+
+## 25. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -1472,5 +1585,7 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | OCR | 接口与架构完整，模型不可复用 | 11 |
 | PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |
 | PDF 导入 / 读取 | API 完整但需授权 key；PocketScan 已用 PdfRenderer 实现导入 | 20 |
-| 签名 / 水印 | 水印链路完整；PocketScan 已实现手写签名 | 21 |
-| 发票 / 票据识别 | 识别、查验、编辑、Excel/PDF 导出链路完整（识别与 xlsx 生成在云端）；PocketScan 已实现本地字段抽取 + CSV 导出 | 23 |
+| 签名 / 水印 | 水印链路完整；PocketScan 已实现手写签名与文字水印 | 21 |
+| 发票 / 票据识别 | 识别、查验、编辑、Excel/PDF 导出链路完整（识别与 xlsx 生成在云端）；PocketScan 已实现本地字段抽取 + CSV 导出 | 22 |
+| 图片转 Word / Excel / PPT | `/image2json` 参数、JSON 版面结构、预览编辑与导出链路完整（还原与转档在云端）；PocketScan 未实现 | 23 |
+| 拍照翻译 | Android 侧采集/裁剪/路由完整，翻译与重绘在 Flutter；PocketScan 未实现 | 24 |

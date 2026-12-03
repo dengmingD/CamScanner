@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.BrandingWatermark
 import androidx.compose.material.icons.outlined.Gesture
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,6 +67,8 @@ import com.example.pocketscan.core.imaging.PhotoEnhancer
 import com.example.pocketscan.core.imaging.ShadowRemover
 import com.example.pocketscan.core.model.PageFilter
 import com.example.pocketscan.core.signature.SignatureStamper
+import com.example.pocketscan.core.watermark.WatermarkConfig
+import com.example.pocketscan.core.watermark.WatermarkStamper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -133,6 +136,8 @@ fun EditorScreen(
     var detecting by remember { mutableStateOf(false) }
     var showSignaturePad by remember { mutableStateOf(false) }
     var signature by remember { mutableStateOf<Bitmap?>(null) }
+    var showWatermark by remember { mutableStateOf(false) }
+    var watermark by remember { mutableStateOf<WatermarkConfig?>(null) }
     val snackbar = remember { SnackbarHostState() }
 
     val runAutoDetect: () -> Unit = {
@@ -172,6 +177,20 @@ fun EditorScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { showWatermark = true },
+                        enabled = !saving && bitmap != null
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.BrandingWatermark,
+                            contentDescription = "水印",
+                            tint = if (watermark != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
                     IconButton(
                         onClick = { showSignaturePad = true },
                         enabled = !saving && bitmap != null
@@ -221,20 +240,26 @@ fun EditorScreen(
                         scope.launch {
                             runCatching {
                                 val output = withContext(Dispatchers.Default) {
-                                    val rendered = renderCropped(source, currentPoints, g, filter)
+                                    var rendered = renderCropped(source, currentPoints, g, filter)
+                                    val mark = watermark
+                                    if (mark != null) {
+                                        val marked = WatermarkStamper.stamp(rendered, mark)
+                                        if (marked !== rendered) rendered.recycle()
+                                        rendered = marked
+                                    }
                                     val stamp = signature
-                                    if (stamp == null) {
-                                        rendered
-                                    } else {
+                                    if (stamp != null) {
                                         val stamped = SignatureStamper.stamp(rendered, stamp)
                                         if (stamped !== rendered) rendered.recycle()
-                                        stamped
+                                        rendered = stamped
                                     }
+                                    rendered
                                 }
                                 repository.updatePageBitmap(pageId, output, filter)
                                 output.recycle()
                                 signature?.recycle()
                                 signature = null
+                                watermark = null
                             }.onSuccess {
                                 saving = false
                                 onDone()
@@ -347,6 +372,16 @@ fun EditorScreen(
                 signature?.recycle()
                 signature = bitmap
                 showSignaturePad = false
+            }
+        )
+    }
+
+    if (showWatermark) {
+        WatermarkDialog(
+            onDismiss = { showWatermark = false },
+            onConfirm = { config ->
+                watermark = config
+                showWatermark = false
             }
         )
     }

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Gesture
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,6 +65,7 @@ import com.example.pocketscan.core.imaging.DocumentEdgeDetector
 import com.example.pocketscan.core.imaging.PhotoEnhancer
 import com.example.pocketscan.core.imaging.ShadowRemover
 import com.example.pocketscan.core.model.PageFilter
+import com.example.pocketscan.core.signature.SignatureStamper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -129,6 +131,8 @@ fun EditorScreen(
     var activePoint by remember { mutableStateOf(-1) }
     val previewFilter = remember(filter) { filter.toComposeColorFilter() }
     var detecting by remember { mutableStateOf(false) }
+    var showSignaturePad by remember { mutableStateOf(false) }
+    var signature by remember { mutableStateOf<Bitmap?>(null) }
     val snackbar = remember { SnackbarHostState() }
 
     val runAutoDetect: () -> Unit = {
@@ -168,6 +172,20 @@ fun EditorScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { showSignaturePad = true },
+                        enabled = !saving && bitmap != null
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Gesture,
+                            contentDescription = "签名",
+                            tint = if (signature != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
                     TextButton(onClick = { runAutoDetect() }, enabled = !detecting) {
                         Text(if (detecting) "检测中…" else "自动检测")
                     }
@@ -203,9 +221,20 @@ fun EditorScreen(
                         scope.launch {
                             runCatching {
                                 val output = withContext(Dispatchers.Default) {
-                                    renderCropped(source, currentPoints, g, filter)
+                                    val rendered = renderCropped(source, currentPoints, g, filter)
+                                    val stamp = signature
+                                    if (stamp == null) {
+                                        rendered
+                                    } else {
+                                        val stamped = SignatureStamper.stamp(rendered, stamp)
+                                        if (stamped !== rendered) rendered.recycle()
+                                        stamped
+                                    }
                                 }
                                 repository.updatePageBitmap(pageId, output, filter)
+                                output.recycle()
+                                signature?.recycle()
+                                signature = null
                             }.onSuccess {
                                 saving = false
                                 onDone()
@@ -309,6 +338,17 @@ fun EditorScreen(
                 }
             }
         }
+    }
+
+    if (showSignaturePad) {
+        SignaturePadDialog(
+            onDismiss = { showSignaturePad = false },
+            onConfirm = { bitmap ->
+                signature?.recycle()
+                signature = bitmap
+                showSignaturePad = false
+            }
+        )
     }
 }
 

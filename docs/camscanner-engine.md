@@ -1303,7 +1303,155 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 真机验证：2 页测试 PDF 导入后生成"pocketscan_test"文档，页面尺寸 1190×1682，列表正常显示；
 - 局限：不支持加密 PDF；导入后再导出会变成图片版 PDF，不保留原矢量文字。
 
-## 21. 逆向覆盖范围小结
+## 21. 签名与水印
+
+### 21.1 签名拍摄
+
+- `CaptureSignatureCaptureScene` 是一个独立拍摄场景，支持**单张/批量**切换（`signature_single` / `signature_batch`，偏好项记忆上次选择），也支持相册导入；
+- 首次进入有引导页（`ic_guide_signature_static`）；
+- 拍完交给 `SignatureCaptureScene`：用 `SignatureMaskView` 做遮罩/裁剪，再通过 `SaveCaptureImageCallback` 保存签名图片；
+- 签名入口与 PDF 签名功能共用 `pdf.signature.tab.SignatureEntranceUtil`。
+
+### 21.2 水印（MarkCam）
+
+- `MarkCamCaptureScene` 是"带水印拍照"模式，水印实时显示在取景界面上；
+- 水印由浮动 View 承载（`IFloatView` + `FloatViewController`），支持拖动、缩放、透明度调整（`FloatViewTouchListener`）；
+- 内容来自多个 ViewModel：模板、文本、时间、地点、天气、自定义标签；
+- 模板和内容分开编辑（`TemplateFragment` / `ContentEditFragment`），修改实时回显到浮动水印；
+- 导出时把水印层合成到照片上（View 转 Bitmap 或走 PDF 水印 API）。
+
+### 21.3 对 PocketScan 的建议
+
+- **签名不要用拍照**：直接做手写板（Compose Canvas + Path），导出透明底 PNG；
+  - 笔迹颜色（黑/蓝）、粗细可调，支持撤销/清空；
+  - 如果确实要从照片提取签名：白色背景归一化 → 自适应阈值 → 保留最大笔迹连通域。
+- **水印做最小版**：文本水印（时间/自定义文本），位置九宫格、透明度、字号、颜色、平铺开关；
+  - 保存页面时用 Canvas 合成；
+  - 导出 PDF 时按页面坐标绘制，不需要改 PDF 工具链。
+- 不建议复刻实时相机水印模式，投入产出比低；在编辑/导出阶段加水印即可。
+
+### 21.4 PocketScan 的实现
+
+编辑器右上角新增"签名"入口，弹出手写板（黑/蓝墨色、清空）：
+
+| 环节 | 做法 |
+|---|---|
+| 绘制 | Compose Canvas + `detectDragGestures` 采集笔画 |
+| 导出 | 按签名板实际像素渲染透明底 Bitmap，并裁掉透明边缘 |
+| 合成 | `SignatureStamper.stamp` 按页面宽度 28% 缩放到右下角，边距 4% |
+| 保存 | 在 `renderCropped` 之后、写库之前叠加；保存后清除签名状态 |
+
+- 代码：[SignaturePadDialog.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/feature/editor/SignaturePadDialog.kt)、[SignatureStamper.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/signature/SignatureStamper.kt)；
+- 真机验证：1200×1600 白页画一笔并保存，右下区域检测到深色像素（0.357%），页面尺寸不变；
+- 局限：签名位置固定右下角、不可拖动；只有清空没有撤销；签名不单独存档，只作用于当前保存。
+
+## 23. 发票 / 票据识别与报销导出
+
+### 23.1 三种入口
+
+| 入口 | 场景类 | 行为 |
+|---|---|---|
+| 发票模式 | `capture/invoice/InvoiceCaptureScene` | 单张拍摄 + 引导弹层（`INVOICE` guide），支持从文件导入（`bank_card_import_doc_file`） |
+| 票据 / 收据模式 | `capture/receipt/ReceiptCaptureScene` | 拍完自动弹识别结果（偏好 `key_677_receipt_auto_show`） |
+| 文档转 Excel | `capture/excel/DocToExcelCaptureScene` | 拍完进入 JSON Doc 预览（`JsonDocPreviewActivity`），表格识别与生成在云端 |
+
+- 发票与票据共用一套“结构化字段 + 导出”骨架，区别只在识别接口与默认字段；
+- 入口都带功能开关/权益判断（`IPOCheck`、`PurchaseSceneAdapter`），导出 Excel/PDF 属于会员能力。
+
+### 23.2 识别与导出接口
+
+| 能力 | 请求 | 关键参数 | 说明 |
+|---|---|---|---|
+| 发票识别 | `POST {host}/bills/ocr` | body 为图片字节流；query `token`、`cs_ept_d`、`md5`、`canvas_size`(=文件长度)、`platform=android` | 返回 `BillsOcrResponse`，可含多张票据 |
+| 收据识别（旧链路） | `POST {host}receipt/ocr` | 同上 + `receipt_ocr_os` | 由配置 `receipt_ocr_os`（1/2）决定是否走新版 |
+| 发票查验 | `POST {CsHosts}/bills/verify` | JSON：`invoice_type`、`invoice_no`、`invoice_code`、`invoice_date`、`invoice_sum`、`invoice_without_tax`、`verify_code` | 返回 `BillsVerifyData` |
+| 批量导出 Excel | `POST {CsHosts}/bills/export`、`{host}receipt/export` | query `output_type=excel`、`title=<文档名>`；body 为 `BillsOcrData` / `Receipt[]` | 服务端直接返回 `.xlsx` 字节流，客户端边读边写文件 |
+
+- 正式 host：`https://open.camscanner.com/edapi/`；沙箱：`https://cs2-sandbox.intsig.net/edapi/`；
+- 上传前预处理：文件 > 10MB 时取最长边 1500 做 `inSampleSize` 为 2 的幂的降采样，JPEG 质量 90；
+- 本地结果缓存：以图片 MD5 为键写入 `{cacheDir}/<md5>.json`，命中直接复用；重拍走 `force` 分支跳过缓存；
+- 并发：`concurrency_cfg.bill` / `concurrency_cfg.receipt`，缺省 3，用固定线程池并发识别多页。
+
+### 23.3 数据结构（`Bills`）
+
+| 字段 | 含义 |
+|---|---|
+| `fields[]` | 结构化字段，每项 `{display_key, display_name, value}`，`display_name` 由服务端按语言给 |
+| `invoice_type` | 发票类型（增值税专票/普票/电子票等，服务端枚举） |
+| `display_kind` / `display_type` | 展示用的种类与票种 |
+| `image_scan` | `{position:int[8], angle:int}`：票据在原图中的四角坐标与旋转角 |
+| `originPath` / `savePath` | 原图路径 / 裁切后票据图路径 |
+| `isInvalid` | 无效票（字段全空时服务端也会回一条占位记录） |
+| `pageSyncId` | 关联页面，字段结果落盘文件名 `<pageSyncId>.data` |
+| `verifyData` | 查验结果（见 23.5） |
+| `billsType` / `ret` / `category` / `currency` | 票据类型、返回码、消费分类、币种 |
+
+- `ret`：`0` 成功、`102` 识别失败（`isRecognizeError`）、`103` 次数用尽（`isFreeTimesUseUp` / `isDailyLimit`）；
+- 常见字段 key：
+  - 发票：`invoice_code`、`invoice_number`、`issue_date`、`invoice_tax_rate`、`invoice_price_without_tax`、`correct_code`（校验码）；
+  - 收据：`date`、`merchant`、`subtotal`、`tax`、`amount`，金额缺失统一回填 `0.00`；
+- 币种映射：`USD→$`、`EUR→€`、`GBP→£`、`JPY→Ұ`、`CNY→¥`、`AUD→A$`、其他空串；
+- 收据分类固定 9 项：`None`、`Gas`、`Restaurant`、`Supermarket`、`Transportation`、`Accommodation`、`Stores`、`Medical`、`Other`。
+
+### 23.4 多票据裁切
+
+- 一张照片可能包含多张票据，识别结果按 `bills_list` 逐张返回；
+- 每张票用 `image_scan.position`（8 个 int = 4 个点）和 `angle` 调 `ScannerUtils.trimImageFWithS(threadCtx, 原图, 输出, 四点, 角度)` 裁出独立票据图；
+- 裁切在识别线程池里紧接着识别完成执行，产出 `_invoice_temp_<uuid>.jpg`，随后作为页面图片入库；
+- 裁切失败（无 `image_scan`）时保留整张原图，字段仍可用。
+
+### 23.5 发票查验
+
+- 只对发票生效，额度来自用户属性 `CamScanner_Bills_Verify`；会员直接视为无限（`Integer.MAX_VALUE`）；
+- 查验前有 1.5s 的最小 loading 时长，避免结果闪一下；
+- 返回 `BillsVerifyData{state, timestamp, invoiceType, invoiceCode, invoiceNumber, invoiceDate, invoiceVerifyDate}`：
+  - `invoiceVerifyDate` 优先用服务端 `timestamp`（秒）格式化，缺失时用当前时间；
+  - 识别字段会回填查验结果中的 `invoiceCode/invoiceNumber/invoiceDate`，并整体挂到 `Bills.verifyData`；
+- 查验失败/额度不足有独立弹窗（`InvoiceVerifyLimitDialog`、`InvoiceUtils.showVerifyFailDialog`）。
+
+### 23.6 编辑、存储与文档归属
+
+- `Bills` 以 JSON 存在 `<pageSyncId>.data`，文件可能经过 `ISEncryptFile` 加密；读取时先判断再解密；
+- 详情页（`InvoiceDetailFragment` + `InvoiceDetailViewModel`）支持逐字段编辑、改币种/分类/备注、补拍、删除票据；
+- 保存时新建或复用“发票夹 <日期>”文档（`cs_618_invoice_folder`），把每张票据图作为页面插入，并刷新页数；
+- 票据字段与页面图片一一对应，删除票据会同步清理图片与 `.data`。
+
+### 23.7 导出
+
+| 类型 | 实现 | 说明 |
+|---|---|---|
+| `excel_pdf`（1） | 先 `/bills/export` 生成 xlsx，再走 `SharePdf` 打包分享 | 最常用，需会员 |
+| `pdf`（2） | `SharePdf` 直接按页面导出 | 票据图 + 字段表 |
+| `image`（3） | `ShareImage` 打包 zip | 只导票据图片 |
+
+- 三种类型的埋点 key 分别为 `excel_pdf` / `pdf` / `image`；
+- 导出的 xlsx 由**服务端生成**，客户端只负责把响应流写入 `{cache}/<文档名>.xlsx`，再交给 office 预览（`ExportExcelFragment`）。
+
+### 23.8 对 PocketScan 的建议
+
+- 识别本身是云端能力（含发票要素抽取、查验），本地无法复刻同等精度，不建议照搬；
+- 本地可做的最小闭环：
+  1. 用现有 PP-OCR 拿全文，按行正则抽金额（含 `¥`/`￥`/`合计`/`total`）、日期、商家首行；
+  2. 做成可编辑字段表（金额/日期/商家/备注），存 Room；
+  3. 导出 CSV（Excel 可直接打开）；确实要 `.xlsx` 时用最小 OOXML（`[Content_Types].xml` + sheet1.xml）手写 zip；
+  4. 一张图多票据时，复用现有边缘检测做手工裁切，而不是依赖 `image_scan` 四点；
+- 发票查验依赖税局/授权接口，跳过。
+
+### 23.9 PocketScan 的实现
+
+| 环节 | 做法 |
+|---|---|
+| 入口 | 文档页 → 更多 → 票据信息 |
+| 抽取 | `ReceiptExtractor` 复用页面 OCR（无缓存先识别），按行规则抽日期、商家、金额、币种、分类 |
+| 表单 | 每页一张卡片，日期/金额/商家/币种/分类/备注均可编辑 |
+| 存储 | Room 新增 `receipts` 表（`pageId` 主键，随文档级联删除），DB v2→v3 迁移 |
+| 导出 | `ReceiptCsvExporter` 输出带 BOM 的 UTF-8 CSV（页码,日期,商家,金额,币种,分类,备注），经 FileProvider 分享 |
+
+- 代码：[ReceiptExtractor.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/receipt/ReceiptExtractor.kt)、[ReceiptCsvExporter.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/receipt/ReceiptCsvExporter.kt)、[ReceiptFieldsDialog.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/feature/document/ReceiptFieldsDialog.kt)；
+- 真机验证：测试页 OCR 文本“永辉超市有限公司 / 2026年3月5日 / 合计 ¥20.50”自动填出 `2026-03-05`、`20.50`、`CNY`、`超市`；把金额改为 `21.80` 保存后 `receipts` 记录正确；导出 CSV 内容为 `1,2026-03-05,永辉超市有限公司,21.80,CNY,超市,`；
+- 局限：一页只对应一张票据；规则抽取对复杂排版不准，需人工校对；不做发票查验和 xlsx。
+
+## 24. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -1324,3 +1472,5 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | OCR | 接口与架构完整，模型不可复用 | 11 |
 | PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |
 | PDF 导入 / 读取 | API 完整但需授权 key；PocketScan 已用 PdfRenderer 实现导入 | 20 |
+| 签名 / 水印 | 水印链路完整；PocketScan 已实现手写签名 | 21 |
+| 发票 / 票据识别 | 识别、查验、编辑、Excel/PDF 导出链路完整（识别与 xlsx 生成在云端）；PocketScan 已实现本地字段抽取 + CSV 导出 | 23 |

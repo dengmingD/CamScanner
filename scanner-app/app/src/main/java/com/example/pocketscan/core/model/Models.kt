@@ -24,3 +24,15 @@ data class ScanDocument(
     val updatedAt: Long,
     val pages: List<ScanPage>
 )
+
+/** 一页票据的要素，pageId 同时作为主键。 */
+data class ReceiptInfo(
+    val pageId: Long,
+    val documentId: Long,
+    val date: String = "",
+    val merchant: String = "",
+    val amount: String = "",
+    val currency: String = "",
+    val category: String = "",
+    val note: String = ""
+)

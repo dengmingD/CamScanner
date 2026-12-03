@@ -8,6 +8,7 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Relation
@@ -53,6 +54,30 @@ data class DocumentWithPages(
     val pages: List<PageEntity>
 )
 
+@Entity(
+    tableName = "receipts",
+    foreignKeys = [
+        ForeignKey(
+            entity = DocumentEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["documentId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("documentId")]
+)
+data class ReceiptEntity(
+    @PrimaryKey val pageId: Long,
+    val documentId: Long,
+    val date: String = "",
+    val merchant: String = "",
+    val amount: String = "",
+    val currency: String = "",
+    val category: String = "",
+    val note: String = "",
+    val updatedAt: Long = 0
+)
+
 @Dao
 interface DocumentDao {
     @Transaction
@@ -96,11 +121,20 @@ interface DocumentDao {
 
     @Query("UPDATE documents SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touchDocument(id: Long, updatedAt: Long)
+
+    @Query("SELECT * FROM receipts WHERE documentId = :documentId ORDER BY pageId")
+    suspend fun getReceipts(documentId: Long): List<ReceiptEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertReceipt(receipt: ReceiptEntity)
+
+    @Query("DELETE FROM receipts WHERE pageId = :pageId")
+    suspend fun deleteReceipt(pageId: Long)
 }
 
 @Database(
-    entities = [DocumentEntity::class, PageEntity::class],
-    version = 2,
+    entities = [DocumentEntity::class, PageEntity::class, ReceiptEntity::class],
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -111,6 +145,32 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE pages ADD COLUMN ocrText TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        /** v2 → v3：新增票据要素表，随文档级联删除。 */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `receipts` (
+                        `pageId` INTEGER NOT NULL,
+                        `documentId` INTEGER NOT NULL,
+                        `date` TEXT NOT NULL,
+                        `merchant` TEXT NOT NULL,
+                        `amount` TEXT NOT NULL,
+                        `currency` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`pageId`),
+                        FOREIGN KEY(`documentId`) REFERENCES `documents`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_receipts_documentId` ON `receipts` (`documentId`)"
+                )
             }
         }
     }

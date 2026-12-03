@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PictureAsPdf
@@ -100,6 +101,7 @@ fun DocumentScreen(
     var isRotating by remember { mutableStateOf(false) }
     var isScanningQr by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var showReceipts by remember { mutableStateOf(false) }
     var qrResult by remember { mutableStateOf<QrCodeReader.Result?>(null) }
     var ocrResult by remember { mutableStateOf<String?>(null) }
 
@@ -298,6 +300,19 @@ fun DocumentScreen(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false }
                         ) {
+                            DropdownMenuItem(
+                                text = { Text("票据信息") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.ReceiptLong,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    showReceipts = true
+                                }
+                            )
                             DropdownMenuItem(
                                 text = { Text("识别二维码") },
                                 leadingIcon = {
@@ -499,6 +514,15 @@ fun DocumentScreen(
                     Text("关闭")
                 }
             }
+        )
+    }
+    val receiptDocument = document
+    if (showReceipts && receiptDocument != null) {
+        ReceiptFieldsDialog(
+            repository = repository,
+            document = receiptDocument,
+            onDismiss = { showReceipts = false },
+            onMessage = { message -> scope.launch { snackbar.showSnackbar(message) } }
         )
     }
 }

@@ -383,6 +383,14 @@ private val MAGIC_MATRIX = floatArrayOf(
  * 去阴影的预览近似。Compose 的 ColorFilter 无法做光照归一化，
  * 真正算法在保存时由 [ShadowRemover] 执行，这里只保证观感接近「阴影被抹平」。
  */
+/** 白板预览：灰度 + 提高对比，接近最终二值化观感。 */
+private val WHITEBOARD_PREVIEW_MATRIX = floatArrayOf(
+    0.36f, 0.708f, 0.132f, 0f, -12f,
+    0.36f, 0.708f, 0.132f, 0f, -12f,
+    0.36f, 0.708f, 0.132f, 0f, -12f,
+    0f, 0f, 0f, 1f, 0f
+)
+
 private val DESHADOW_PREVIEW_MATRIX = floatArrayOf(
     1.05f, 0f, 0f, 0f, 26f,
     0f, 1.05f, 0f, 0f, 26f,
@@ -394,6 +402,7 @@ private fun applyFilter(bitmap: Bitmap, filter: PageFilter): Bitmap = when (filt
     PageFilter.ORIGINAL -> bitmap
     PageFilter.GRAYSCALE -> PhotoEnhancer.binarize(bitmap)
     PageFilter.MAGIC -> PhotoEnhancer.enhanceMagic(bitmap)
+    PageFilter.WHITEBOARD -> PhotoEnhancer.enhanceWhiteboard(bitmap)
     PageFilter.DESHADOW -> ShadowRemover.removeShadow(bitmap)
 }
 
@@ -403,5 +412,6 @@ private fun PageFilter.toComposeColorFilter(): ColorFilter? = when (this) {
         ColorMatrix().apply { setToSaturation(0f) }
     )
     PageFilter.MAGIC -> ColorFilter.colorMatrix(ColorMatrix(MAGIC_MATRIX))
+    PageFilter.WHITEBOARD -> ColorFilter.colorMatrix(ColorMatrix(WHITEBOARD_PREVIEW_MATRIX))
     PageFilter.DESHADOW -> ColorFilter.colorMatrix(ColorMatrix(DESHADOW_PREVIEW_MATRIX))
 }

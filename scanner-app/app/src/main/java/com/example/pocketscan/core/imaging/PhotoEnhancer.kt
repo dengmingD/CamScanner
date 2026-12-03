@@ -4,7 +4,9 @@ import android.graphics.Bitmap
 import android.util.Log
 import org.opencv.android.Utils
 import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import kotlin.math.max
@@ -36,6 +38,53 @@ object PhotoEnhancer {
         applyGrayWorldWhiteBalance(rgb)
         applyClahe(rgb)
         applyUnsharpMask(rgb)
+    }
+
+    /**
+     * 白板增强：光照归一化 + 暗底自动反色 + 自适应二值化。
+     * 对应扫描全能王的 ENHANCE_PAD(118) / ENHANCE_PAD_BOARD(120) 一类预设。
+     */
+    fun enhanceWhiteboard(source: Bitmap): Bitmap = process(source) { rgb ->
+        val gray = Mat()
+        val background = Mat()
+        val normalized = Mat()
+        val grayFloat = Mat()
+        val backgroundFloat = Mat()
+        try {
+            Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
+            val side = (min(rgb.width(), rgb.height()) / 8).coerceAtLeast(31)
+            val kernel = if (side % 2 == 0) side + 1 else side
+            Imgproc.GaussianBlur(
+                gray,
+                background,
+                Size(kernel.toDouble(), kernel.toDouble()),
+                0.0
+            )
+            gray.convertTo(grayFloat, CvType.CV_32F)
+            background.convertTo(backgroundFloat, CvType.CV_32F)
+            Core.add(backgroundFloat, Scalar(8.0), backgroundFloat)
+            Core.divide(grayFloat, backgroundFloat, normalized, 255.0)
+            normalized.convertTo(normalized, CvType.CV_8UC1)
+
+            // 深色黑板自动反色
+            if (Core.mean(normalized).`val`[0] < 110.0) {
+                Core.bitwise_not(normalized, normalized)
+            }
+            Imgproc.medianBlur(normalized, normalized, 3)
+            Imgproc.adaptiveThreshold(
+                normalized,
+                normalized,
+                255.0,
+                Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+                Imgproc.THRESH_BINARY,
+                adaptiveBlockSize(normalized),
+                10.0
+            )
+            Imgproc.cvtColor(normalized, rgb, Imgproc.COLOR_GRAY2RGB)
+        } finally {
+            listOf(gray, background, normalized, grayFloat, backgroundFloat)
+                .forEach { it.release() }
+        }
     }
 
     fun binarize(source: Bitmap): Bitmap = process(source) { rgb ->

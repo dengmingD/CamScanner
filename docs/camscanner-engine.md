@@ -1158,7 +1158,74 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 真机验证：生成 `https://example.com/pocketscan` 的二维码页面，识别为 `QR_CODE`，内容正确，"打开/复制"按钮正常；
 - 局限：目前只做静态页面识别，拍摄页的实时扫码、扫码历史未实现。
 
-## 19. 逆向覆盖范围小结
+## 19. 白板 / 书写垫
+
+### 19.1 两个不同功能
+
+| 功能 | 入口 | 说明 |
+|---|---|---|
+| 白板拍摄 | `WhitePadScene` | 拍实体白板，走文档拍摄链路，只是预设了增强和标签 |
+| 书写垫 | `WritingPadScene` + `PadLocalModelEnhance` | 拍"书写垫/写字板"上的纸，检测垫子边缘后替换背景 |
+
+### 19.2 白板拍摄
+
+- 继承 `MultiSupportCaptureScene`，支持现场拍摄和相册导入；
+- 首拍前弹引导（`CaptureCommonGuideClient`），提供示例图和"体验"入口；
+- 拍完打标签 `0CS690TagWhitePad20230625`，docType=2，用于后续归类；
+- 增强不单独实现，直接用 pad 系列的增强模式。
+
+### 19.3 书写垫的本地处理
+
+`PadLocalModelEnhance.Oo08(index, trimPath, padPath)` 的分支：
+
+| index | 处理 |
+|---:|---|
+| 0 | 走普通文档增强 |
+| 118 | `m38619808`：垫子图直接做普通增强 |
+| 119 | `m38620888`：反色（`ImageProcessor.ReflectBinaryColorShiftImgFile(src, dst, 1)`），结果缓存到 `pad_inverse.jpg` |
+| 120 | 板背景：`ReflectBinaryColorShiftBitmapBG(src, bg_pad_board, 2)` |
+| 121 | 纸背景：`ReflectBinaryColorShiftBitmapBG(src, bg_pad_paper, 3)` |
+
+- `ReflectBinaryColorShiftBitmapBG` 是**背景替换**：把笔迹从原图里分离出来，再贴到模板背景上，mode 2/3 对应深色板与纸；
+- 反色模式只是 `ReflectBinaryColorShiftBitmap`，和发票反色共用同一个 native；
+- 结果缓存在 `pad_paper_bg.jpg` / `pad_board_bg.jpg` / `pad_inverse.jpg` / `pad_board.jpg` 等临时文件，避免重复计算。
+
+### 19.4 垫子边框与合成
+
+- 云端配置 `write_pad_config.display_effect` 提供 `inverse`、`board_paper`、`paper` 三种效果，各自带 `effect_switch`，按 `index` 排序后放进增强列表；
+- `PadFrameItem` 描述垫子边框：`across_url` / `mullion_url`（横框/竖框两种素材）、四边 padding；
+- `PadLocalModelEnhance.O8(source, dst, frameUrl, watermarkPath, framePadding)`：
+  1. 按 padding 把原图缩放/裁切到边框内区域；
+  2. 画上边框素材；
+  3. 右下角可选贴水印；
+  4. 以质量 100 输出。
+- 也就是说，"书写垫"本质是**固定边框模板 + 背景替换**，不依赖模型推理。
+
+### 19.5 对 PocketScan 的建议
+
+- 白板模式值得做，书写垫（实体配件）场景太窄，可以不做：
+  1. 白板拍摄：复用现有拍照 + 裁剪，增强用"高对比黑白"（自适应阈值 + 背景拉白 + 去反光）；
+  2. 去反光：高光区域（V>250、S<30）做 inpaint 或直接用去阴影的背景归一化压掉；
+  3. 笔迹增强：先灰度化，再用形态学闭运算连接笔画，最后二值化，避免细笔画断裂；
+  4. 不要试图复刻 `ReflectBinaryColorShift`，它依赖 native 和专用模板背景。
+- 如果以后要做"白板/黑板"两种预设，用同一套滤镜加两个参数集即可（白板偏亮、黑板反色）。
+
+### 19.6 PocketScan 的实现
+
+编辑器新增"白板"滤镜（`PageFilter.WHITEBOARD`），实现在 [PhotoEnhancer.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/imaging/PhotoEnhancer.kt) 的 `enhanceWhiteboard`：
+
+| 步骤 | 做法 |
+|---|---|
+| 光照归一化 | 灰度图用大核高斯（短边/8）估背景，原图除以背景，压掉渐变和反光 |
+| 暗底反色 | 归一化后均值 <110 视为黑板，整体反色 |
+| 去噪 | 3×3 中值 |
+| 二值化 | 高斯自适应阈值（块 51、C 10），输出白底黑字 |
+
+- 编辑器预览用灰度 + 高对比矩阵近似，真正处理在保存时执行；
+- 实测合成白板图（带渐变和右上角反光）：均值 `216.7 → 247.3`，纯白占比 `13.05% → 96.5%`，深色笔迹占比 `2.01% → 2.99%`，反光被抹平且文字保留；
+- 局限：没有做笔迹的形态学连接，细线条可能断；黑板只做整体反色，不做黑白版式区分。
+
+## 20. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -1175,5 +1242,6 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | 证件扫描模式 | 采集链与拼版模板完整；PocketScan 已实现身份证版 | 16 |
 | 页面场景分类 | 两套体系与 50 类标签完整；PocketScan 已实现 OCR 智能标题 | 17 |
 | 二维码 / 条码 | 双引擎与 17 种格式完整；PocketScan 已实现页面二维码识别 | 18 |
+| 白板 / 书写垫 | 书写垫背景替换依赖 native；PocketScan 已实现白板滤镜 | 19 |
 | OCR | 接口与架构完整，模型不可复用 | 11 |
 | PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |

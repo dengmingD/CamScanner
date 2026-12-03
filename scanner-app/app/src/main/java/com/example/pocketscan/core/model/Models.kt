@@ -3,6 +3,7 @@ package com.example.pocketscan.core.model
 enum class PageFilter(val label: String) {
     ORIGINAL("原图"),
     MAGIC("魔法增强"),
+    WHITEBOARD("白板"),
     GRAYSCALE("黑白"),
     DESHADOW("去阴影")
 }

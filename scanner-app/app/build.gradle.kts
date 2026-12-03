@@ -84,6 +84,7 @@ dependencies {
 
     implementation(libs.opencv)
     implementation(libs.onnxruntime.android)
+    implementation(libs.zxing.core)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

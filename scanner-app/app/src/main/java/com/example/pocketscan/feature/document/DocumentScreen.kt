@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,7 +29,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.ScreenRotation
 import androidx.compose.material.icons.outlined.TextSnippet
 import androidx.compose.material.icons.outlined.VerticalSplit
@@ -37,6 +40,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -70,6 +75,7 @@ import com.example.pocketscan.core.imaging.OrientationCorrector
 import com.example.pocketscan.core.model.ScanPage
 import com.example.pocketscan.core.ocr.OcrEngine
 import com.example.pocketscan.core.ocr.SmartTitle
+import com.example.pocketscan.core.qr.QrCodeReader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -92,6 +98,9 @@ fun DocumentScreen(
     var isRecognizing by remember { mutableStateOf(false) }
     var isStitching by remember { mutableStateOf(false) }
     var isRotating by remember { mutableStateOf(false) }
+    var isScanningQr by remember { mutableStateOf(false) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var qrResult by remember { mutableStateOf<QrCodeReader.Result?>(null) }
     var ocrResult by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
@@ -270,6 +279,61 @@ fun DocumentScreen(
                             Icon(Icons.Outlined.TextSnippet, contentDescription = "识别文字")
                         }
                     }
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            enabled = !isScanningQr && !isRecognizing && !isStitching && !isRotating &&
+                                !document?.pages.isNullOrEmpty()
+                        ) {
+                            if (isScanningQr) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Outlined.MoreVert, contentDescription = "更多")
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("识别二维码") },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.QrCodeScanner, contentDescription = null)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    val pages = document?.pages ?: return@DropdownMenuItem
+                                    if (pages.isEmpty()) return@DropdownMenuItem
+                                    scope.launch {
+                                        isScanningQr = true
+                                        val found = withContext(Dispatchers.Default) {
+                                            var result: QrCodeReader.Result? = null
+                                            for (page in pages) {
+                                                val bitmap = repository.loadPageBitmap(page.id)
+                                                    ?: continue
+                                                try {
+                                                    result = QrCodeReader.decode(bitmap)
+                                                } finally {
+                                                    bitmap.recycle()
+                                                }
+                                                if (result != null) break
+                                            }
+                                            result
+                                        }
+                                        isScanningQr = false
+                                        if (found == null) {
+                                            snackbar.showSnackbar("未识别到二维码/条码")
+                                        } else {
+                                            qrResult = found
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface
@@ -376,6 +440,62 @@ fun DocumentScreen(
             },
             dismissButton = {
                 TextButton(onClick = { ocrResult = null }) {
+                    Text("关闭")
+                }
+            }
+        )
+    }
+
+    val qr = qrResult
+    if (qr != null) {
+        val isLink = qr.text.startsWith("http://") || qr.text.startsWith("https://")
+        AlertDialog(
+            onDismissRequest = { qrResult = null },
+            title = { Text("扫码结果") },
+            text = {
+                Column {
+                    Text(
+                        text = qr.format,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SelectionContainer {
+                        Text(
+                            text = qr.text,
+                            modifier = Modifier.verticalScroll(rememberScrollState())
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isLink) {
+                        TextButton(onClick = {
+                            val target = qr.text
+                            qrResult = null
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                            }.onFailure {
+                                scope.launch { snackbar.showSnackbar("无法打开链接") }
+                            }
+                        }) {
+                            Text("打开")
+                        }
+                    }
+                    TextButton(onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                            as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("扫码结果", qr.text))
+                        qrResult = null
+                        scope.launch { snackbar.showSnackbar("已复制到剪贴板") }
+                    }) {
+                        Text("复制")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { qrResult = null }) {
                     Text("关闭")
                 }
             }

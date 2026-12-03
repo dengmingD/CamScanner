@@ -1084,7 +1084,81 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 答题卡类页面会命中"考生须知/正确填涂/考号"等版式词而放弃改名，不再出现之前误取水印"O樂O"的情况；
 - 局限：没有版面模型，表单类文档可能找不到理想标题；目前也没有手动改名入口。
 
-## 18. 逆向覆盖范围小结
+## 18. 二维码 / 条码
+
+### 18.1 双引擎与选择逻辑
+
+| 引擎 | 实现 | 依赖 |
+|---|---|---|
+| Google Barhopper | ML Kit `BarcodeScanning` | `libbarhopper_v3.so`（约 4.9MB） |
+| ZXing | `com.google.zxing` 纯 Java | 无 native |
+
+`QRBarUtil.O8()` 的选择顺序：
+
+1. Barhopper native 加载失败（`UnsatisfiedLinkError`）→ 直接用 ZXing；
+2. 否则读实验开关：`0` → ZXing，非 `0` → Google ML Kit。
+
+也就是说**默认走 ZXing**，只有实验组才用 Google。两个 handler 都同时支持预览流连续解码和对静态图片解码。
+
+### 18.2 ZXing 解码细节
+
+| 场景 | 做法 |
+|---|---|
+| 预览流 | `PlanarYUVLuminanceSource`（NV21）→ `HybridBinarizer` → `MultiFormatReader` |
+| 静态图片 | `BitmapFactory` 按 `outHeight / 400` 降采样 → `getPixels` → `RGBLuminanceSource` → `HybridBinarizer` |
+| 提示项 | `POSSIBLE_FORMATS`、`CHARACTER_SET=UTF-8`、`TRY_HARDER` |
+
+支持的 17 种格式：`AZTEC`、`CODABAR`、`CODE_39/93/128`、`DATA_MATRIX`、`EAN_8/13`、`ITF`、`MAXICODE`、`PDF_417`、`QR_CODE`、`RSS_14`、`RSS_EXPANDED`、`UPC_A/E`、`UPC_EAN_EXTENSION`。
+
+解码日志会打印耗时、内容和格式，例如 `decode Found barcode in 37 ms, content=..., code=QR_CODE`。
+
+### 18.3 结果模型与动作分发
+
+- `CsBarcodeFormat` 是抽象类，每种格式自带字符串 id；`m36507o() != 1` 归类为 `qr_code`，否则 `bar_code`；
+- 结果统一为 `CsBarResultModel`，ZXing / Google 各有一个子类；
+- 动作（`QRCodeResultHandle`）：
+
+| 内容 | 动作 |
+|---|---|
+| URL | `Patterns.WEB_URL` 精确匹配后打开浏览器 |
+| CamScanner 分享链接 | 解析 path，拼 `camscannerdoc://share/show?sid=...&server_url=...&from=qr` 深链 |
+| 登录二维码 | `QrWebLogin` 走登录流程 |
+| 发送到电脑 | `extra_send_to_pc` / `qr_push_body` |
+| 普通文本 | 复制 |
+| 历史记录 | `QrCodeHistoryRepo`，区分二维码/线性码展示 |
+
+### 18.4 扫描界面
+
+- `QRBarCodeCaptureScene` 负责预览、扫描框（`DisplayFramingRectInterface`）和重扫；
+- 预览流持续尝试解码，命中后停；
+- 埋点：`CSScanCodeResult`（copy/open/search）、`CSScan`（scan_code）。
+
+### 18.5 对 PocketScan 的建议
+
+- **依赖选 ZXing core**：纯 Java、约 500KB，不依赖 GMS，和现有 CameraX 组合最省事；ML Kit 需要 GMS 且会增加 native 包体；
+- 两个入口就够：
+  1. 拍摄页增加"扫码"模式：CameraX `ImageAnalysis` 帧 → YUV → `PlanarYUVLuminanceSource` → 解码；
+  2. 文档页增加"识别二维码"：对当前页 Bitmap 用 `RGBLuminanceSource` 解码一次；
+- 解码频率限制在 200ms 一次，并只解码取景框区域，避免持续满帧解码耗电；
+- 结果处理先做最小闭环：URL 给出"打开"、文本给出"复制"；历史记录和发到电脑暂不做。
+
+### 18.6 PocketScan 的实现
+
+入口在文档页右上角"更多 → 识别二维码"，逐页解码，命中第一张就停：
+
+| 环节 | 做法 |
+|---|---|
+| 依赖 | `com.google.zxing:core:3.5.3`（纯 Java，无 native） |
+| 预处理 | 长边超过 1600 先缩放，减少大图解码耗时 |
+| 提示项 | 17 种 `POSSIBLE_FORMATS` + `CHARACTER_SET=UTF-8` + `TRY_HARDER` |
+| 重试 | 正常像素解码失败后，用反相像素再解一次，兼容深色背景的码 |
+| 结果 | 对话框展示格式和内容；URL 额外提供"打开"，统一支持"复制" |
+
+- 代码：[QrCodeReader.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/qr/QrCodeReader.kt)；
+- 真机验证：生成 `https://example.com/pocketscan` 的二维码页面，识别为 `QR_CODE`，内容正确，"打开/复制"按钮正常；
+- 局限：目前只做静态页面识别，拍摄页的实时扫码、扫码历史未实现。
+
+## 19. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -1100,5 +1174,6 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | 文档方向检测 | 调用链与开关完整；PocketScan 已用 OCR 打分实现 | 15 |
 | 证件扫描模式 | 采集链与拼版模板完整；PocketScan 已实现身份证版 | 16 |
 | 页面场景分类 | 两套体系与 50 类标签完整；PocketScan 已实现 OCR 智能标题 | 17 |
+| 二维码 / 条码 | 双引擎与 17 种格式完整；PocketScan 已实现页面二维码识别 | 18 |
 | OCR | 接口与架构完整，模型不可复用 | 11 |
 | PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |

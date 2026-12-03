@@ -2,6 +2,7 @@ package com.example.pocketscan.core.data
 
 import android.content.Context
 import android.graphics.Bitmap
+import com.example.pocketscan.core.imaging.DoublePageSplitter
 import com.example.pocketscan.core.model.PageFilter
 import com.example.pocketscan.core.model.ReceiptInfo
 import com.example.pocketscan.core.model.ScanDocument
@@ -57,6 +58,58 @@ class DocumentRepository(
 
     suspend fun getPage(pageId: Long): ScanPage? = withContext(Dispatchers.IO) {
         dao.getPage(pageId)?.toModel()
+    }
+
+    /** 在指定顺序之后插入一页，后续页面顺延。 */
+    suspend fun addPageAfter(
+        documentId: Long,
+        afterOrder: Int,
+        bitmap: Bitmap,
+        filter: PageFilter
+    ): Long = withContext(Dispatchers.IO) {
+        val path = imageStore.savePage(bitmap)
+        dao.shiftPageOrders(documentId, afterOrder)
+        val pageId = dao.insertPage(
+            PageEntity(
+                documentId = documentId,
+                imagePath = path,
+                orderIndex = afterOrder + 1,
+                filter = filter.name
+            )
+        )
+        dao.touchDocument(documentId, System.currentTimeMillis())
+        pageId
+    }
+
+    /** 对文档内所有页面尝试双页拆分，返回成功拆分的页数。 */
+    suspend fun splitDoublePages(documentId: Long): Int = withContext(Dispatchers.IO) {
+        val document = dao.getDocumentWithPages(documentId)?.toModel() ?: return@withContext 0
+        var inserted = 0
+        var offset = 0
+        for (page in document.pages.sortedBy { it.orderIndex }) {
+            val bitmap = imageStore.loadPage(page.imagePath) ?: continue
+            try {
+                val halves = DoublePageSplitter.split(bitmap)
+                if (halves.size == 2) {
+                    val left = halves[0]
+                    val right = halves[1]
+                    try {
+                        updatePageBitmap(page.id, left, page.filter)
+                        addPageAfter(documentId, page.orderIndex + offset, right, page.filter)
+                        offset++
+                        inserted++
+                    } finally {
+                        if (left !== bitmap && !left.isRecycled) left.recycle()
+                        if (right !== bitmap && !right.isRecycled) right.recycle()
+                    }
+                } else if (halves.size == 1 && halves[0] !== bitmap) {
+                    halves[0].recycle()
+                }
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
+        }
+        inserted
     }
 
     suspend fun loadPageBitmap(pageId: Long): Bitmap? = withContext(Dispatchers.IO) {

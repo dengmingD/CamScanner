@@ -1564,7 +1564,512 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 最小闭环：OCR 段落 → 翻译 → 以“原文/译文对照列表”展示，支持复制，不做原位重绘；
 - 若要做“译文图片版”：按原文行框填白后用译文重绘，字体与排版只能近似，收益低、成本高，建议后置。
 
-## 25. 逆向覆盖范围小结
+## 25. 书籍 / 双页拆分（BookSplitter）
+
+### 25.1 入口与交互
+
+- 拍摄模式：`CaptureMode.BOOK_SPLITTER`，场景类 `capture/book/BookCaptureScene`；
+- 取景框中线用 `BookSplitterPreview` 绘制（竖屏画竖虚线，宽屏/横屏画横虚线，默认 20dp 内边距），提示用户把书脊对准中线；
+- 支持单拍与连拍；拍完进入后台队列，缩略图显示"已拆页数"，点缩略图可查看/丢弃；
+- 自动翻页（可选）：`BookAutoTurnManager` 用 `PageScanner.InitDetectFrameTurnPage(10)` 初始化，持续用预览帧判断是否翻页，命中后倒计时自动拍下一张；
+- 首次进入有引导页（`R.string.cs_646...` 一类的书籍模式说明）。
+
+### 25.2 拆分算法
+
+| 步骤 | 调用 | 说明 |
+|---|---|---|
+| 解码 | `ScannerUtils.decodeImageS(path, false)` | 得到原生 image struct 指针 |
+| 检测 | `PageScanner.ScanImgPNew(ptr, outBorders[16], mode)` | `mode=2` 双页、`0` 单页；返回值=检测到的页数，`outBorders` 填两页四角（每页 8 个 int） |
+| 越界修正 | `BookSplitterAndSaveTask` 内 `m30904O00` | 把四点限制在图像宽高内 |
+| 方向判定 | `PageScanner.getDocDirectionPtr(ptr, sessionId, 0.5f)` → `ScannerUtils.getRotation` | 返回 0/90/180/270 |
+| 左右交换 | `BookSplitterModel.swapBorders` | 双页且方向为倒置时交换左右半页 |
+| 日漫顺序 | `PreferenceHelper` 开关 | 从右往左阅读时再次交换左右页；`bookmode_text_angle_6730` 控制文字角度修正 |
+
+- `ScanImgPNew` 的返回值与 `BooksplitterUtils.m30939o0` 配合：返回 0/1 时只保留有效的一半，返回 2 时输出两页；
+- 单页模式下即使拍到双页也只输出一页，避免误拆。
+
+### 25.3 裁剪与增强
+
+- `BooksplitterUtils.bookTrimAndEnhance`：对每页四角先经 `HightlightRegion` 圆整，再把每页任务提交到固定 2 线程池；
+- 输出尺寸预估：`PageScanner.GetDewarpImageWH(border, inSize, outSize, false)`，再按原图比例缩放；
+- 增强模式取自 `FilterModeManager(CaptureMode.BOOK_SPLITTER)`，与普通页面同一套滤镜；超清滤镜（`-12`）走 `BookUseSuperFilterHelper`；
+- 去模糊开关（`DeBlurUtils.isDeBlurOn`）开启时先 `ScannerUtils.deBlurImagePtr`；
+- 每个半页产出三条路径：原图 raw、增强图 image、缩略图 thumb；`ScannerEngine.createEmptyImageS` 用于预占位。
+
+### 25.4 入库与命名
+
+- `BookSplitterManager.insertSpliceImage`：批量 `ContentProviderOperation` 插入，页码从当前文档页数 +1 递增；
+- 页面属性包含 raw/image/thumb 路径、`border`（`DBUtil` 换算到原图坐标）、`orig_rotation`、增强模式；
+- 新文档标题为"扫描书籍 + 时间"（`BooksplitterUtils.createBooksplitterTitle`），已有文档则追加；
+- 插入后 `SyncUtil` 标脏，与普通扫描页一致；失败时清理已写文件；
+- 处理队列为 `LinkedBlockingDeque(100)`，串行拆分、内部并发裁剪，缩略图数量即队列深度。
+
+### 25.5 对 PocketScan 的建议
+
+- 本地可做轻量双页拆分，不需要 native：
+  1. 灰度后做纵向梯度投影（Sobel + 列求和），取中间区域的暗谷作为书脊候选；
+  2. 中线两侧文字宽度都足够才判为双页，否则按单页；
+  3. 左右各用一个四边形裁切（复用现有 `DocumentEdgeDetector` / LSD 结果）；
+  4. 复用现有透视矫正、曲线拉直与滤镜；
+- 自动翻页依赖持续预览帧与模型，不建议复刻；
+- 阅读顺序（右→左）做成开关即可；书脊弯曲可用中间窄条做简单去弯；
+- 「跨页合并」（`CrossPageMergeActivity`，错题本场景）方向相反，暂不做。
+
+### 25.6 PocketScan 的实现
+
+| 环节 | 做法 |
+|---|---|
+| 入口 | 文档页 → 更多 → 拆分双页 |
+| 检测 | `DoublePageSplitter.detectSpine`：降采样到 480 宽，灰度列投影求暗度，在中央 25%~75% 平滑后找局部峰值，要求比中位数高 10、比两侧均值高 6 |
+| 切分 | 按书脊 x 竖直切成左右两张，不回收原图 |
+| 入库 | 左半页覆盖当前页，右半页用 `addPageAfter` 插入下一页，后续页面 `orderIndex` 顺延 |
+| 反馈 | 返回成功拆分的页数，提示“已拆分 N 页双页”或“未检测到双页” |
+
+- 代码：[DoublePageSplitter.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/imaging/DoublePageSplitter.kt)；
+- 真机验证：1200×1600 合成双页（书脊 x=590~620，两侧各 8 行文字），拆分后得到 600×1600 左右两页，两页内侧边缘灰度均值均为 70（书脊带），左右文字各自保留，文档页数 1→2；
+- 局限：只支持竖直书脊且拍摄较正，倾斜/弯曲书脊会切不齐；未做自动翻页与左右阅读顺序开关；拆分后左页 OCR 缓存会清空。
+
+## 26. 分享与打印
+
+### 26.1 分享类型
+
+| 类型 | 类 | 说明 |
+|---|---|---|
+| 图片 | `share/type/img/ShareImage` | 单张/多张 JPG，可叠加免费水印 |
+| 长图 | `share/type/img/ShareLongImage` | 多页纵向拼接后分享 |
+| 拼图 | `share/type/img/SharePuzzle` | 2/4 宫格拼版 |
+| 保存相册 | `share/type/img/ShareSaveDCIM` | 页面图/PDF 转图片写入相册 |
+| PDF | `share/type/PdfShare`、`BaseImagePdf` | 图片版 PDF；可选加密/水印 |
+| Word / Office | `ShareWord`、`ShareOffice`、`ShareOfficeByEmail` | JSON 文档转 docx/xlsx 后分享 |
+| 邮件 | `ShareEmail` | 直接走邮件客户端 |
+| 打印 | `ShareAirPrint` | 走系统 AirPrint/打印面板 |
+| 链接 / 发送电脑 | `share/type/link/SendToPc` + `ShareOptimization` | 上传后生成链接或给电脑端拉取 |
+| 翻译结果 | `FlutterTranslateShareWord` | 译文文档导出 |
+
+- 统一由 `ShareHelper` / `ShareHelperV2` 分发，所有类型继承 `BaseShare`；
+- 分享前会统一做「格式转换 → 压缩 → 可选的免费水印」三步。
+
+### 26.2 免费水印策略（`ShareFreeWatermarkControl`）
+
+- 开关来自商品配置 `free_remove_watermark_times.watermark_switch`，为 0 时不启用该策略；
+- 付费版/会员直接无水印；
+- 非会员每月有 `monthly_free_times` 次免费去水印额度：本地按服务器 `service_time` 判断跨月并重置计数；
+- 额度以服务端 `CamScanner_Watermarks` 余额为准，`tryDeductionWatermark` 扣减成功后写回本地；
+- 配置 `us_share_watermark_free > 0` 时可额外放宽；
+- 分享图片时由 `ShareImage` 根据上述判断决定是否叠加水印（水印渲染见 21.2）。
+
+### 26.3 链接分享上传（`ShareOptimization`）
+
+- 文档拆成三类对象上传：
+  1. 页面描述 `.jpage`（页码、旋转、边框等）；
+  2. 原始/增强图片；
+  3. office 版面 JSON（`pic_2_office` 的缓存文件）。
+- 每个对象对应一个 `UploadAction`/`UploadState`，带进度与取消；上传失败可中断整体流程；
+- 文件名带页面 syncId 与 md5，传输内容可用 `AESEncUtil` 加密；
+- 并发上限 15（`m87632o0` 返回 15），与 `SendToPc` 配合供电脑端拉取。
+
+### 26.4 打印
+
+入口 `PrintTypeDialog` 提供两种方式：
+
+| 方式 | 链路 | 说明 |
+|---|---|---|
+| 应用内打印 | `PrintUtil.printDocImpl` → `PrintAssistActivity` → `GpyDelegateImpl` / Quyin printkit | 连接品牌打印机，支持 A4/照片纸、批量扫描后直接打印 |
+| 系统打印 | `SystemPreviewActivity` → `CsPrintImageAdapter`（`PrintDocumentAdapter`）→ Android 打印服务 | 无需装打印机 App，兼容任意打印服务 |
+
+系统打印适配器 `CsPrintImageAdapter` 的关键处理：
+
+- 页图最长边 > 3000 时按 2 的幂降采样，`inMutable=true`；
+- 黑白模式：`ColorMatrix.setSaturation(0)` 后画到 `RGB_565`；
+- `PrintInfo.orientation == 1` 时旋转 90°；
+- `PrintInfo.scaleMode == 2` 用 `Math.max` 填满页面，否则 `Math.min` 适配（默认 `scaleMode=1`、`orientation=2`）；
+- 用 `PrintedPdfDocument` 逐页绘制，`onLayout` 返回页数，`onWrite` 输出 PDF 给打印服务。
+
+### 26.5 对 PocketScan 的建议
+
+- 分享：现有 `ACTION_SEND + FileProvider` 已够用，补「分享 JPG」和「保存到相册（MediaStore）」；
+- 水印：本地版不做付费策略，给一个「分享时加水印」开关即可，复用 `WatermarkStamper`；
+- 打印：直接用 Android Print Framework，自定义 `PrintDocumentAdapter`，参考 3000px 降采样、黑白转换、fit/fill 两种缩放；不接第三方打印 SDK；
+- 长图/拼图分享可复用现有 `LongImageStitcher`，不必单独造轮子。
+
+### 26.6 PocketScan 的长图导出
+
+| 环节 | 做法 |
+|---|---|
+| 入口 | 文档页 → 更多 → 导出长图 |
+| 拼接 | `LongImageExporter.export` 调 `LongImageStitcher.stitch`：有重叠做特征融合，无重叠按高度纵向堆叠 |
+| 输出 | JPEG（质量 92）写入 `cache/exports/<标题>_长图_<时间戳>.jpg` |
+| 分享 | FileProvider + `ACTION_SEND`（`image/jpeg`），可直接从分享面板保存到相册 |
+
+- 代码：[LongImageExporter.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/export/LongImageExporter.kt)；
+- 真机验证：1200×1600 的 PAGE 1 / PAGE 2 两页导出为 1200×3200，上下内容正确，分享面板正常弹出，文件约 68KB；
+- 局限：产物在 cache 目录，系统清理后失效；「保存相册」由分享面板完成。
+
+### 26.7 PocketScan 的页面导出 JPG
+
+| 环节 | 做法 |
+|---|---|
+| 入口 | 文档页 → 更多 → 导出 JPG |
+| 导出 | `PageImageExporter.exportToGallery` 逐页压缩 JPEG 92 写入相册 `Pictures/PocketScan` |
+| 兼容 | Android 10+ 用 `MediaStore` + `RELATIVE_PATH` + `IS_PENDING`；9 及以下写应用外部目录并 `MediaScannerConnection` 通知 |
+| 反馈 | 返回成功张数，提示“已导出 N 张到相册” |
+
+- 代码：[PageImageExporter.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/export/PageImageExporter.kt)；
+- 真机验证：1200×1600 页面导出为同名 JPG（1200×1600，约 19KB），落在 `Pictures/PocketScan`，内容正确；
+- 局限：Android 9 及以下文件实际在应用外部目录，卸载应用会被清理。
+
+## 27. 云同步（TianShu）
+
+### 27.1 状态字段
+
+文档/页面表上有一组同步字段（从查询条件推断）：
+
+| 字段 | 作用 |
+|---|---|
+| `sync_state` | 整体状态：`-1` 待上传、`0` 正常、`1/2/3/5` 中间态、`7` 已上传原图/完成 |
+| `sync_extra_state` | 附加状态（0 正常 / 1 待定 / 2 特殊），配合主状态使用 |
+| `sync_doc_id` / `sync_image_id` | 云端文档/页面 id |
+| `sync_jpage_state` | 页面描述 `.jpage` 的上传状态 |
+| `sync_raw_jpg_state` | 原图备份的上传状态 |
+| `office_file_sync_state` | Office/JSON 文档文件状态 |
+| `modified` / `last_modified` | 本地与云端版本时间戳，用于冲突判断 |
+
+- 页面级还有 `sync_jpg_error_type` 等错误位，失败后可单独重试；
+- 文档同步与页面同步分开推进，互不阻塞。
+
+### 27.2 触发条件
+
+- 必须已登录且网络可用；开启「仅 WiFi 同步」时，移动网络下只提示不执行；
+- 网络恢复广播（`ConnectReceiver` / `NetWorkConnectReceiver`）会拉起同步；
+- 本地增删改后由 `SyncUtil` 标脏（`sync_state = -1` 等），再交给 `SyncThread`；
+- `PriorityUploadDocManager` 让最近打开/修改的文档优先上传。
+
+### 27.3 同步线程与队列
+
+- `SyncThread` 是单例 + `Handler` 消息队列，挂载一组 `AbstractSyncOperation`；
+- 每轮大致顺序：`DirSyncFromServer`（目录）→ `DocSyncOperation`（文档/页面）→ `TagSyncOperation`（标签）→ 优先文档上传；
+- 具体上传/下载由 TianShu `SyncApi` 执行，回调 `SyncState` 与进度；
+- 失败按对象记录 `SyncErrorCode(jpgErrorCode, jpageErrorCode, jdocErrorCode)`，下一轮只重试失败项；
+- 图片上传是并发的，下载由 `ImageDownloadControl` 批量调度。
+
+### 27.4 上传内容
+
+| 对象 | 文件 | 内容 |
+|---|---|---|
+| 文档 | `.jdoc`（`DocJson`） | 标题、目录、时间、页数、标签、属性 |
+| 页面 | `.jpage`（`PageJson`） | 页序、旋转、边框、滤镜、原图/增强图、OCR 状态 |
+| 图片 | `.jpg` | 增强图；可选原图（`image_backup` / `sync_raw_jpg_state`） |
+| 版面 | `.json` | Word/Excel 的 JSON 版面（`JSON_DOCX` / `JSON_XLSX`） |
+| 其他 | `OcrJson` / `MarkJson` / `PenJson` / `TagJson` / `RewardJson` | OCR 结果、标注、手写、标签、激励 |
+
+- 图片走流式上传（`PageUploadAction.FFInputStream`），带 md5 与长度校验；
+- 下载可先取压缩图（`/download_resize_jpg`），需要时再拉原图；
+- 本地文件可能经 `ISEncryptFile` 加密，同步前解密、下载后按需再加密。
+
+### 27.5 下载与补偿
+
+- 先拉目录与文档元数据，再按页面 `sync_state` 过滤（排除 1/2/5 表示本地已有）；
+- 图片批量下载后写入 `pages` 目录，刷新数据库并重建缩略图；
+- 版本升级后 `CompensateDocSyncManager` 会补拉缺失的页与文件，按顺序安装并记录进度；
+- 冲突处理以 `modified` / `last_modified` 与同步状态为准，本地较新的改动优先上传。
+
+### 27.6 对 PocketScan 的建议
+
+- 个人项目不必自建账号与云端；优先做「备份/恢复」：
+  1. 文档元数据 + 页面图打包 zip，内含 `manifest.json`；
+  2. 手动或定时备份到 SAF 目录 / WebDAV；
+  3. 恢复时按 manifest 重建文档与页面顺序；
+- 若要多端：每文档一个 manifest、图片按 md5 内容寻址，状态只用 `pending / uploading / synced / failed` 四态即可；
+- 本地加密可参考 `ISEncryptFile` 的思路：AES + 文件头标记，读取时先解密再解码。
+
+## 28. 文档加密与电子签名
+
+### 28.1 文件夹加密（DirEncrypt）
+
+- 4 位数字密码，入口在文件夹菜单，设置/修改/校验/引导四个 Fragment（`DirEncryptSetFragment`、`DirEncryptVerifyFragment`、`DirEncryptCheckFragment`）；
+- 密码哈希：`MD5("Intsig_" + pwd)`（`DirEncryptUtil.m54005O`），同时存本地 `key_dir_encrypt_pwd` 与云端同步属性 `dir_pwd`（`DirPwdData.dir_pwd`）；
+- 访问加密文件夹时由 `DirEncryptLoginInterceptor` 拦截：
+  - 本次进程内已验证过则直接放行；
+  - 开启生物识别时跳 `/bio/auth`（`BioAuthActivity`）；
+  - 否则跳 `/dir/encrypt` 输入密码；
+- 忘记密码走 `lost_password` 分支：清空 `dir_pwd`、重置本地状态并埋点；
+- 辅助能力：`DirEncryptGuideDialog` 新手引导、`EncryptUpgradeDialog` 会员升级、`BatchEncryptDocTipDialog` 批量加密提示；
+- 注意：文件夹加密是**逻辑锁**，页面图片文件本身未加密，只控制 UI 访问。
+
+### 28.2 单文档加密（DocEncrypt）
+
+- 密码按文档绑定：`AESEncUtil.encrypt(docSyncId + password, EncType.SecurityCheck)`（`DocEncryptUtils.O8`）；
+- 支持设置、修改、移除、忘记密码（`DocEncryptActivity` + `DocEncryptOpClient` + `DocPasswordSettingDialog` / `ChangeDocPwdDialog` / `CancelDocPwdDialog` / `UnlockDocPwdDialog`）；
+- 打开加密文档先校验密码，验证通过后本次会话内可访问；
+- 导入加密 PDF 时弹 `DialogSkipEncryptPdf`（跳过或输入密码）；
+- 导出时可生成带密码的 PDF（`HDImageManager.tryEncryptPdf`）。
+
+### 28.3 电子签名（ESign / newsign）
+
+| 数据字段（`ESignInfo`） | 含义 |
+|---|---|
+| `sid` / `encrypt_id` | 签署任务 id / 加密标识 |
+| `file_status` | 文件状态（草稿/已发起等） |
+| `sign_status` | 签署状态（未签/完成） |
+| `real_sign` | 是否实名签署 |
+| `user_role` / `share_with_me` / `share_channel` | 角色、是否分享给我、分享渠道 |
+| `expire_time` / `finish_tm` | 截止时间 / 完成时间 |
+| `manager_nickname` / `url` | 发起人 / 详情链接 |
+
+流程：
+
+1. 选文档 → `ESignHelper.createTempDoc` 复制为 PDF 到 `ESignDir`；
+2. 添加签名（手写板、`SignatureDao` 签名库、拍照签名，见 21.1）；
+3. 选择签署人（通讯录 / 邀请链接 / 微信小程序）并设置截止时间；
+4. 实名认证（`ESignRealNameAuthWebAction` 打开 H5）后才能正式签署；
+5. 签署后服务端记录签名与时间戳，生成签署报告/公证报告（`ESignReport`、`NotarialReport`）。
+
+- 配置开关：`esign_v1`、`esign_login_opt`、`esign_pdf_local_exec`（本地执行 PDF 签名）、`esign_pay_login_order`；
+- 分享：签署邀请链接（微信小程序）、完成通知、报告分享；
+- 合规能力（实名、时间戳、公证）全部依赖云端/第三方，本地不产生法律效力凭证。
+
+### 28.4 对 PocketScan 的建议
+
+- 文件夹锁：4 位 PIN + `SHA-256(salt + pwd)` 存 `EncryptedSharedPreferences`，进入文件夹验证一次；可选 `BiometricPrompt`；不要照搬 `MD5("Intsig_" + pwd)`；
+- 单文档密码：Room 存 `hash(docId + pwd)`，打开时校验；导出加密 PDF 暂缓（Android 无内置 PDF 加密，需 PDFBox/PDFium）；
+- 电子签名：不做完整签署平台；可提供“签名图 + 日期”的离线签章（复用现有签名与水印），并明确提示不具备法律效力。
+
+## 29. 证件照制作
+
+### 29.1 入口与交互
+
+- 拍摄场景 `CertificatePhotoRefactorCaptureScene`（`CaptureMode` 证件照）：
+  - 默认前置摄像头，切换摄像头有一次性提示（`key_663_had_show_camera_switch_tips`）；
+  - 底部是规格 SKU 横向列表，拍完自动选中当前规格；
+  - 未登录时先走合规登录（`LoginForComplianceDialog`、`CSLoginCaller`）；
+- 拍完进入 `CardPhotoMakeLoadingActivity` 上传制作，完成后到 `CertificatePhotoPreviewActivity` 预览与保存；
+- 也支持相册导入。
+
+### 29.2 制作接口
+
+| 接口 | 说明 |
+|---|---|
+| `POST {CsHosts}/third_api_card_make` | 提交制作：`fid`、`url`、`product_id`、`is_beautify`、`is_enhance=1`、`bg_color`、`clothes_id`、`is_diy`、`mm_width/mm_height`、`px_width/px_height` |
+| `GET {api}/query_card_photo` | 按 `order_id` 查询结果，参数含 `token/cs_ept_d`、`pay`、`distributorid`、`language`、`app_type` |
+| `GET {CsHosts}/get_third_card_image` | 取缓存/成品图 |
+| `POST {CsHosts}/add_certification_log` | 制作埋点 |
+| `GET {CsHosts}/query_property_use_count` | 查询 `CamScanner_Profile_Card_Format` 的当月使用次数 |
+
+- 抠图、换背景、美颜、换装全部在云端完成；客户端只负责拍照、上传、轮询结果和展示；
+- `pay` 参数区分付费/免费通道，免费用户有额度限制。
+
+### 29.3 规格与排版
+
+- `SkuEntity`：`category_id`（1 英寸 / 2 签证 / 3 证件）、`dpi`、`mm_width/mm_height`、`px_width/px_height`、`product_id`、`name`、排序字段；
+- `IdPhotoInfo`：`product_id`、`bg_color`、`is_beautify`、`clothes_id`、`mm/px` 尺寸、结果 `url`、`error_prompt`；
+- 结果会生成 3 页：高清照、排版照（typeset）、原图；
+- `CertificateJigsawUtil` 支持 `TYPE_14_18`、`TYPE_14_20`、`TYPE_16_20`、`US_PASSPORT` 四种排版，在 6 寸相纸上按 mm 规格排多张；
+- 规格列表与排版类型来自服务端下发，客户端只做展示与拼版。
+
+### 29.4 对 PocketScan 的建议
+
+- 本地可做「简易证件照」：
+  1. 规格预设：1 寸 25×35mm、2 寸 35×49mm、小二寸 33×48mm，按 300dpi 换算像素；
+  2. 人脸检测：ML Kit Face Detection，按“头顶留白 + 下巴位置”自动裁切；
+  3. 背景替换：ML Kit Selfie Segmentation 或人像分割，替换白/蓝/红纯色背景；
+  4. 导出单张 + 6 寸排版（如 8 张 1 寸），复用现有打印/分享链路；
+- 不做 AI 换装、精修美颜与各国签证规格库（后续可用配置表扩展）；
+- 不做实名/活体等合规能力。
+
+## 30. 智能擦除与错题扫描
+
+### 30.1 智能擦除（SmartErase）
+
+- 入口：图片控制台、文件夹、拍照后均可进入 `SmartEraseActivity`（`SmartEraseUtils.m90011o` 打包 `SmartEraseBundle`）；
+- Bundle 内容：输入图片路径列表、输出路径列表、`ParcelDocInfo`（保存到文档/新建）、是否自动裁切、是否保存为新文档/直接替换、来源标记、docId；
+- 结果通过 Activity result 返回 `SmartEraseResultData`（结果图列表、原图列表、docId）；
+- `SmartEraseDocumentCreator` 按配置新建文档或直接替换原页，`SmartEraseDocHelper` 负责标题与文档信息；
+- `SmartEraseShareActivity` 可直接分享擦除结果。
+
+### 30.2 擦除接口
+
+| 项 | 内容 |
+|---|---|
+| 请求 | `POST {CsHosts}/erase_note`，multipart 图片 |
+| 参数 | `token`、`cs_ept_d`、`ttype`（`question` 等） |
+| 返回 | `SmartEraseResponse{ret, data{image, errorCode}}` |
+| 次数用尽 | `ret = 10020006` → `EraseLimitException` |
+| 敏感内容 | `data.errorCode = 1099` → `SERVER_FAILURE_DATA_SENSITIVE` |
+| 成功 | 下载 `data.image` 到本地 `erase_wrong_*.jpg` |
+
+- 擦除模型完全在云端，客户端只做上传、结果落库与前后处理。
+
+### 30.3 错题扫描（WrongScan）
+
+每页处理顺序：
+
+1. `EraseAndBoxQuestionHandler` 先调 `/erase_note` 去掉手写答案；
+2. 再调 `TopicDetectApi`：`POST {CsHosts}/question/ocr`，参数 `token`、`cs_ept_d`、`md5`、`canvas_size`，附加 `question_scan=1`，body 为图片字节；
+3. 返回 `QuestionOcrResponse.data.ocr_result.lines[]`，每行带 `poly[8]` 与 `property`，转成 `QuestionBorder(RectF)`。
+
+- `WrongScanPreviewActivity` + `QuestionSelectionFragment(V2)` 展示题目框，支持手动画框、删除、跨页合并（`CrossPageMergeActivity`）；
+- 结果按题目裁剪保存为错题；错题本的拼版打印由 `topic` 包的 `JigsawTemplate`、`PaperSize`、`TopicPreview` 完成；
+- 擦除失败（次数/敏感）时该页可跳过或重试，框题仍可继续。
+
+### 30.4 对 PocketScan 的建议
+
+- 不做云端擦除；本地可做「轻量去手写」：
+  1. 灰度 + 自适应阈值区分印刷体与手写（笔画宽度、连通域尺寸、颜色）；
+  2. 用 OCR 行框定位文字，按色相过滤蓝色/铅笔色手写；
+  3. 剩余连通域用 OpenCV `inpaint` 填补纸面；
+  4. 效果有限，提供“手动涂抹擦除”兜底；
+- 错题扫描可本地做「行框 → 题目框」：PP-OCR 行坐标按纵向间距聚类成题，支持手动画框与导出题目图片；
+- 跨页合并可复用长图拼接思路（上下拼接 + 裁切）。
+
+## 31. 公式识别
+
+### 31.1 入口
+
+- 拍摄模式：`capture/topic/formula/FormulaCaptureScene`，取景框提示对准公式，拍完直接识别；
+- 也可从文档页/图片进入（`FormulaResultActivity`、`ImageListActivity`）；
+- 批量识别结果由 `BatchFormulaResultFragment` 汇总展示。
+
+### 31.2 识别接口
+
+| 能力 | 接口 / 类 | 说明 |
+|---|---|---|
+| 公式 OCR | `formula_ocr`（`FormulaOcr`） | 返回 `ResultData{formulaOcrDatas[], topicDatas[]}` |
+| 公式/题目提取 | `formula_extract`、`formula_extract_select`（`FormulaTopicExtract`） | 把整页里的公式与题目分开，支持框选复识 |
+| 题目 OCR | `POST {CsHosts}/question/ocr` | 与错题扫描共用，返回行框与属性 |
+
+- 识别结果行结构 `FormulaLineData`：`id`、`poly[8]`（行四边形）、`text`（公式文本/LaTeX 写法）、`pageId`；
+- 题目行结构 `TopicLineData` 类似，额外带题目属性；
+- 请求参数与其它 OCR 接口一致：`token`、`cs_ept_d`、`md5`、`canvas_size`，body 为图片；
+- 免费次数与会员权益由 `FormulaControl`、`FormularRevenueStrategyUtils` 控制。
+
+### 31.3 结果处理
+
+- 结果列表按行渲染公式（本地公式渲染或 WebView），支持编辑、删除、多选、复制；
+- 保存/分享到 Word：`shareWordWithFormula`、`shareWordWithTopic`，把公式转成 Word 公式或图片；
+- 识别错误可通过 `BadCaseImgUpload` 上传原图与结果，用于回流；
+- 批量模式支持多页公式/题目合并导出。
+
+### 31.4 对 PocketScan 的建议
+
+- 本地做完整公式识别不现实，可选：
+  1. 接入数学 OCR 模型的移动端版本（LaTeX-OCR / pix2tex 的 ONNX/TFLite 转换）；
+  2. 用现有 OCR 行框 + 启发式筛公式行（含 `=`、`∫`、`∑`、`√`、上下标等符号密度高）；
+  3. 结果以 LaTeX 文本展示，支持复制；渲染可用 KaTeX WebView；
+  4. 不做 Word OMML 转换，导出图片或纯文本即可；
+- 只做“公式收藏”时，保存行图 + LaTeX 文本就够用。
+
+## 32. 银行流水识别
+
+### 32.1 入口与流程
+
+- 文档/图片入口选择「银行流水」，由 `BankCardJournalViewModel` 组织；支持相册、PDF 导入与多页批量；
+- 识别是异步任务：
+  1. 提交：`POST /bankbills/page/batch`，参数 `doc_id`，body 为 `page_list[{page_id, upload_time}]`；
+  2. 轮询：`GET /bankbills/result/query/page?doc_id=&page_id=` 获取单页结果；
+- 结果页 `BankCardJournalResultFragment`：左侧原图、右侧交易表格，支持逐页切换与错误提示；
+- 服务基址：生产 `https://cs8.intsig.net/edapi`，沙箱 `https://cs1-sandbox.intsig.net/edapi`。
+
+### 32.2 数据结构
+
+`BankCardJournalResultData`（单页结果）：
+
+| 字段 | 含义 |
+|---|---|
+| `title` | 银行/账单标题 |
+| `self_name` / `self_account` | 户名 / 账号 |
+| `start_trade_data` / `end_trade_data` | 起止交易日期 |
+| `income` / `expenses` | 收入 / 支出合计 |
+| `count` | 交易笔数 |
+| `trade_list[]` | 交易行列表 |
+| `angle` / `width` / `height` / `upload_time` | 原图方向、尺寸、上传时间 |
+
+`BankCardJournalPageItemData`（交易行）：
+
+| 字段 | 含义 |
+|---|---|
+| `trade_data` | 交易日期 |
+| `other_name` | 对方户名 |
+| `summary` | 摘要/用途 |
+| `trade_amount` | 交易金额 |
+| `rest_amount` | 余额 |
+| `expect_trade_amount` | 校验金额 |
+| `err_type` | 校验错误类型 |
+| `position` | 该行在原图中的四边形 |
+
+- `err_type` 与 `expect_trade_amount` 用于金额核对，识别异常行会在列表标记。
+
+### 32.3 导出与分享
+
+- `POST /bankbills/result/export/v2` 返回 Excel 字节流（服务端生成，客户端落盘）；
+- 支持导出 Excel、与发票合并导出（`shareExcelWithInvoice`）、保存到相册、单页分享；
+- 删除单页结果：`POST /bankbills/result/delete/page`（`doc_id` + 页码）。
+
+### 32.4 对 PocketScan 的建议
+
+- 不做银行模板级流水识别；本地可做「记账式流水」：
+  1. OCR 全文 + 表格线检测（Hough）切分行列；
+  2. 按列关键词（日期/摘要/金额/余额）映射，金额用正则校验；
+  3. 汇总收入/支出，导出 CSV（复用票据导出）；
+  4. 可与发票条目合并导出 CSV；
+- 不做银行模板适配与对账校验，保持通用表格解析即可。
+
+## 33. 其它能力：录音笔记 / 扫描计数 / 文档转换工具
+
+### 33.1 录音笔记（核对结论）
+
+- 全包扫描后，**本版本没有独立的录音/语音笔记模块**：没有录音笔记的 Activity/Service，也没有 `AudioRecord`、`SpeechRecognizer` 引用；
+- `android.media.MediaRecorder` 只在硬件扫描仪模块被引用，对应文案 `cs_720_scanner_22`（“正在录音 / Recording audio...”）、“Record Again”、“Couldn't record”，属于 Apex 1 AI Scanner、P1/P2 便携打印机的设备配对/录音，不是手机端笔记功能；
+- 手写笔记由 `com/intsig/note/engine`（GL 绘制、笔/橡皮、历史栈、页/附件）+ `com/intsig/notes` 的 `NoteActivity` 提供，即书写垫，不含音频；
+- 结论：录音笔记在该 APK 中不存在，后续不做。
+
+### 33.2 扫描计数（CountNumber）
+
+- 入口：`CaptureMode` 计数，场景 `capture/count/CountNumberCaptureScene` + `CountNumberFragment`/`CountNumberActivity`，先框选/拍摄待计数区域；
+- 接口：
+
+| 接口 | 参数 | 返回 |
+|---|---|---|
+| `POST {CsHosts.m24884O()}/count/v2/classify` | `token`、`cs_ept_d`、`md5`、`canvas_size`、`platform=android`、`auto_match=1`，body 为图片 | `ClassificationData{CamScanner_Counter, image_id, count_result}` |
+| `POST {CsHosts}/count/v2/match` | `token`、`cs_ept_d`、`category=N`，JSON body | `MatchData`（手动选类别后重新匹配） |
+
+- `FullCountResult`：`category`（类别）、`number`（数量）、`area`（区域）、`position`（每个目标的点/框坐标）；
+- 客户端把 `position` 转成 `Rect` 叠加编号点，支持手动加点/删点（`CountNumberUIState.AddState` / `DeleteState` / `ClassificationChoiceState`）；
+- `CamScanner_Counter` 是剩余次数，用尽时 `useUpCount=true` 并弹提示；
+- 计数模型（分类 + 匹配）在云端。
+
+### 33.3 文档转换工具（CSAIDocumentConvertHelper）
+
+统一入口 `CSAIDocumentConvertHelper.convert(activity, ConvertConfig)`，按场景 `type` 分发：
+
+| type | 转换器 | 作用 |
+|---|---|---|
+| `CSToWordPage` | `ToWordDocumentConverter` | 图片/PDF 转 Word |
+| `CSToExcelPage` | `ToExcelDocumentConverter` | 图片/PDF 转 Excel |
+| `CSToPPTPage` | `ToPPTConverter` | 转 PPT |
+| `CSDocToLongPicPage` | `ToLongImgDocumentConverter` | 转长图 |
+| `CSDocToPicPage` | `PdfToImageConverter` | PDF 转图片 |
+| `CSDocExtractPage` | `ExtractDocumentConverter` | 提取页面/拆分 |
+| `CSAiPicDetectDocSelect` | `AiImageDetectConverter` | 智能选图 |
+| `CSDocEncryptPage` | `EncryptDocumentConverter` | 加密文档 |
+| `CSAddWatermarkPage` | `AddWaterMarkDocumentConverter` | 加水印 |
+| `CSWatermarkSelectPage` | `RemoveMarkDocumentConverter` | 去水印 |
+| `CSCompressPage` | `DocCompressDocumentConverter` | 压缩 |
+| `CSSignaturePage` | `ESignDocumentConverter` | 电子签名 |
+| `CSDocAdjustPage` | `PageSortDocumentConverter` | 页面排序 |
+| `CSImageClarifyPage` | `HDImageDocumentConverter` | 高清化 |
+| 默认 | `SmartEraseDocumentConverter` | 智能擦除 |
+
+- `ConvertConfig`：`docIdList`、`isToWord`、`isExcel`、`isImgDoc`、`isDeleteSource`、`from`、`pdfToOfficeEntrance`、`type`；
+- 执行：`BaseDocumentConverter.performOfficeConversion` 在协程中取 `OfficeDocData`（本地缓存或服务端），再交给 `PdfToOfficeMain` 走 PDF→Office 转换；完成后下载结果并打开/分享/入库；
+- 转档本身在云端，会员与次数校验在各个 Converter 内完成。
+
+### 33.4 对 PocketScan 的建议
+
+- 录音笔记：不做；
+- 扫描计数：本地可做「手动点选计数」或简单轮廓/blob 计数（对规则目标），不做云端分类；UI 可用编号点叠加；
+- 转换工具：本地可实现 PDF↔图片、长图、压缩、加密、水印、签名（均已有基础能力）；Word/Excel/PPT 转档不做。
+
+## 34. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -1589,3 +2094,14 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | 发票 / 票据识别 | 识别、查验、编辑、Excel/PDF 导出链路完整（识别与 xlsx 生成在云端）；PocketScan 已实现本地字段抽取 + CSV 导出 | 22 |
 | 图片转 Word / Excel / PPT | `/image2json` 参数、JSON 版面结构、预览编辑与导出链路完整（还原与转档在云端）；PocketScan 未实现 | 23 |
 | 拍照翻译 | Android 侧采集/裁剪/路由完整，翻译与重绘在 Flutter；PocketScan 未实现 | 24 |
+| 书籍 / 双页拆分 | 检测、方向判定、裁剪增强与入库链路完整（检测在 native）；PocketScan 已实现竖直书脊拆分 | 25 |
+| 分享 / 打印 | 分享类型、免费水印、链接上传与系统打印链路完整；PocketScan 已实现长图导出、页面 JPG 导出与分享 | 26 |
+| 云同步（TianShu） | 状态字段、触发条件、同步线程、上传对象与补偿链路完整；PocketScan 未实现 | 27 |
+| 文档加密 / 电子签名 | 文件夹锁、单文档密码、ESign 流程与数据模型完整（签署/公证在云端）；PocketScan 未实现 | 28 |
+| 证件照制作 | 拍摄、制作接口、SKU 规格与排版链路完整（抠图/换装/美颜在云端）；PocketScan 未实现 | 29 |
+| 智能擦除 / 错题扫描 | 擦除接口、题目检测、框选与保存链路完整（模型在云端）；PocketScan 未实现 | 30 |
+| 公式识别 | 拍摄、formula_ocr/formula_extract、结果编辑与分享链路完整（识别在云端）；PocketScan 未实现 | 31 |
+| 银行流水识别 | 批量识别、结果结构与 Excel 导出链路完整（识别/导出在云端）；PocketScan 未实现 | 32 |
+| 录音笔记 | 本版本无独立模块，仅有硬件扫描仪录音文案与手写笔记引擎 | 33 |
+| 扫描计数 | 分类/匹配接口与交互完整（计数模型在云端）；PocketScan 未实现 | 33 |
+| 文档转换工具 | 转换器分发与执行流程完整（转档在云端）；PocketScan 未实现 | 33 |

@@ -122,6 +122,9 @@ interface DocumentDao {
     @Query("UPDATE documents SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touchDocument(id: Long, updatedAt: Long)
 
+    @Query("UPDATE pages SET orderIndex = orderIndex + 1 WHERE documentId = :documentId AND orderIndex > :orderIndex")
+    suspend fun shiftPageOrders(documentId: Long, orderIndex: Int)
+
     @Query("SELECT * FROM receipts WHERE documentId = :documentId ORDER BY pageId")
     suspend fun getReceipts(documentId: Long): List<ReceiptEntity>
 

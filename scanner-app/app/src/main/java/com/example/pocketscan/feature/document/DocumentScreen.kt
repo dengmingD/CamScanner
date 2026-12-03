@@ -28,9 +28,12 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Photo
+import androidx.compose.material.icons.outlined.SaveAlt
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.ScreenRotation
@@ -71,6 +74,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.pocketscan.core.data.DocumentRepository
+import com.example.pocketscan.core.export.LongImageExporter
+import com.example.pocketscan.core.export.PageImageExporter
 import com.example.pocketscan.core.imaging.LongImageStitcher
 import com.example.pocketscan.core.imaging.OrientationCorrector
 import com.example.pocketscan.core.model.ScanPage
@@ -100,6 +105,9 @@ fun DocumentScreen(
     var isStitching by remember { mutableStateOf(false) }
     var isRotating by remember { mutableStateOf(false) }
     var isScanningQr by remember { mutableStateOf(false) }
+    var isSplitting by remember { mutableStateOf(false) }
+    var isExportingLong by remember { mutableStateOf(false) }
+    var isExportingImages by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var showReceipts by remember { mutableStateOf(false) }
     var qrResult by remember { mutableStateOf<QrCodeReader.Result?>(null) }
@@ -284,10 +292,11 @@ fun DocumentScreen(
                     Box {
                         IconButton(
                             onClick = { menuExpanded = true },
-                            enabled = !isScanningQr && !isRecognizing && !isStitching && !isRotating &&
-                                !document?.pages.isNullOrEmpty()
+                            enabled = !isScanningQr && !isSplitting && !isExportingLong &&
+                                !isExportingImages && !isRecognizing && !isStitching &&
+                                !isRotating && !document?.pages.isNullOrEmpty()
                         ) {
-                            if (isScanningQr) {
+                            if (isScanningQr || isSplitting || isExportingLong || isExportingImages) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.dp
@@ -300,6 +309,125 @@ fun DocumentScreen(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false }
                         ) {
+                            DropdownMenuItem(
+                                text = { Text("拆分双页") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.CallSplit,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    val pages = document?.pages ?: return@DropdownMenuItem
+                                    if (pages.isEmpty()) return@DropdownMenuItem
+                                    scope.launch {
+                                        isSplitting = true
+                                        val count = withContext(Dispatchers.IO) {
+                                            runCatching { repository.splitDoublePages(documentId) }
+                                                .getOrDefault(0)
+                                        }
+                                        isSplitting = false
+                                        snackbar.showSnackbar(
+                                            if (count > 0) "已拆分 $count 页双页" else "未检测到双页"
+                                        )
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导出长图") },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.Photo, contentDescription = null)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    val pages = document?.pages ?: return@DropdownMenuItem
+                                    if (pages.size < 2) {
+                                        scope.launch {
+                                            snackbar.showSnackbar("可用页面不足，无法导出长图")
+                                        }
+                                        return@DropdownMenuItem
+                                    }
+                                    val title = document?.title ?: "文档"
+                                    scope.launch {
+                                        isExportingLong = true
+                                        val file = withContext(Dispatchers.Default) {
+                                            val bitmaps = mutableListOf<Bitmap>()
+                                            try {
+                                                pages.forEach { page ->
+                                                    repository.loadPageBitmap(page.id)
+                                                        ?.let { bitmaps.add(it) }
+                                                }
+                                                if (bitmaps.size < 2) {
+                                                    null
+                                                } else {
+                                                    runCatching {
+                                                        LongImageExporter.export(
+                                                            context,
+                                                            title,
+                                                            bitmaps
+                                                        )
+                                                    }.getOrNull()
+                                                }
+                                            } finally {
+                                                bitmaps.forEach {
+                                                    if (!it.isRecycled) it.recycle()
+                                                }
+                                            }
+                                        }
+                                        isExportingLong = false
+                                        if (file != null) {
+                                            snackbar.showSnackbar("已导出长图")
+                                            LongImageExporter.share(context, file)
+                                        } else {
+                                            snackbar.showSnackbar("导出长图失败")
+                                        }
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导出 JPG") },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.SaveAlt, contentDescription = null)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    val pages = document?.pages ?: return@DropdownMenuItem
+                                    if (pages.isEmpty()) return@DropdownMenuItem
+                                    val title = document?.title ?: "文档"
+                                    scope.launch {
+                                        isExportingImages = true
+                                        val count = withContext(Dispatchers.IO) {
+                                            val bitmaps = mutableListOf<Bitmap>()
+                                            try {
+                                                pages.forEach { page ->
+                                                    repository.loadPageBitmap(page.id)
+                                                        ?.let { bitmaps.add(it) }
+                                                }
+                                                runCatching {
+                                                    PageImageExporter.exportToGallery(
+                                                        context,
+                                                        title,
+                                                        bitmaps
+                                                    )
+                                                }.getOrDefault(0)
+                                            } finally {
+                                                bitmaps.forEach {
+                                                    if (!it.isRecycled) it.recycle()
+                                                }
+                                            }
+                                        }
+                                        isExportingImages = false
+                                        snackbar.showSnackbar(
+                                            if (count > 0) {
+                                                "已导出 $count 张到相册"
+                                            } else {
+                                                "导出失败"
+                                            }
+                                        )
+                                    }
+                                }
+                            )
                             DropdownMenuItem(
                                 text = { Text("票据信息") },
                                 leadingIcon = {

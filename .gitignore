@@ -1,0 +1,25 @@
+# 逆向分析样本与产物
+/scan.apk
+/output/
+/PocketScan-MVP.zip
+
+# 根目录测试图
+/*.png
+/*.jpg
+
+# 工具与缓存
+/.workbuddy/
+/.screenshots/
+
+# Android / Gradle
+scanner-app/.gradle/
+scanner-app/build/
+scanner-app/app/build/
+scanner-app/.kotlin/
+scanner-app/local.properties
+*.iml
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

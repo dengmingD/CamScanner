@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PocketScan</string>
+    <string name="camera_permission_required">需要相机权限才能扫描文档</string>
+    <string name="capture">拍摄</string>
+    <string name="retake">重拍</string>
+    <string name="apply">应用</string>
+    <string name="done">完成</string>
+    <string name="export_pdf">导出 PDF</string>
+    <string name="add_page">添加页面</string>
+    <string name="new_scan">新建扫描</string>
+    <string name="empty_title">还没有扫描文档</string>
+    <string name="empty_subtitle">点击右下角按钮，开始第一次扫描</string>
+</resources>

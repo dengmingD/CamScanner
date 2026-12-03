@@ -1,0 +1,118 @@
+package com.example.pocketscan.core.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import com.example.pocketscan.core.model.PageFilter
+import com.example.pocketscan.core.model.ScanDocument
+import com.example.pocketscan.core.model.ScanPage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import java.io.File
+
+class DocumentRepository(
+    private val dao: DocumentDao,
+    private val imageStore: ImageStore,
+    private val context: Context
+) {
+
+    fun observeDocuments(): Flow<List<ScanDocument>> =
+        dao.observeDocuments().map { list -> list.map { it.toModel() } }
+
+    fun observeDocument(id: Long): Flow<ScanDocument?> =
+        dao.observeDocument(id).map { it?.toModel() }
+
+    suspend fun createDocument(title: String): Long = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        dao.insertDocument(
+            DocumentEntity(
+                title = title,
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+    }
+
+    suspend fun addPage(
+        documentId: Long,
+        bitmap: Bitmap,
+        filter: PageFilter = PageFilter.ORIGINAL
+    ): Long = withContext(Dispatchers.IO) {
+        val path = imageStore.savePage(bitmap)
+        val order = dao.maxPageOrder(documentId) + 1
+        val pageId = dao.insertPage(
+            PageEntity(
+                documentId = documentId,
+                imagePath = path,
+                orderIndex = order,
+                filter = filter.name
+            )
+        )
+        dao.touchDocument(documentId, System.currentTimeMillis())
+        pageId
+    }
+
+    suspend fun getPage(pageId: Long): ScanPage? = withContext(Dispatchers.IO) {
+        dao.getPage(pageId)?.toModel()
+    }
+
+    suspend fun loadPageBitmap(pageId: Long): Bitmap? = withContext(Dispatchers.IO) {
+        val page = dao.getPage(pageId) ?: return@withContext null
+        imageStore.loadPage(page.imagePath)
+    }
+
+    suspend fun updatePageBitmap(
+        pageId: Long,
+        bitmap: Bitmap,
+        filter: PageFilter
+    ): Unit = withContext(Dispatchers.IO) {
+        val page = dao.getPage(pageId) ?: return@withContext
+        val oldPath = page.imagePath
+        val newPath = imageStore.savePage(bitmap)
+        dao.updatePage(page.copy(imagePath = newPath, filter = filter.name))
+        dao.touchDocument(page.documentId, System.currentTimeMillis())
+        imageStore.deletePage(oldPath)
+    }
+
+    suspend fun updatePageFilter(pageId: Long, filter: PageFilter): Unit = withContext(Dispatchers.IO) {
+        val page = dao.getPage(pageId) ?: return@withContext
+        dao.updatePage(page.copy(filter = filter.name))
+        dao.touchDocument(page.documentId, System.currentTimeMillis())
+    }
+
+    suspend fun deletePage(pageId: Long): Unit = withContext(Dispatchers.IO) {
+        val page = dao.getPage(pageId) ?: return@withContext
+        dao.deletePage(page)
+        imageStore.deletePage(page.imagePath)
+        dao.touchDocument(page.documentId, System.currentTimeMillis())
+    }
+
+    suspend fun deleteDocument(documentId: Long): Unit = withContext(Dispatchers.IO) {
+        val document = dao.getDocumentWithPages(documentId)
+        document?.pages?.forEach { imageStore.deletePage(it.imagePath) }
+        dao.deleteDocument(documentId)
+    }
+
+    suspend fun exportPdf(documentId: Long): File = withContext(Dispatchers.IO) {
+        val document = dao.getDocumentWithPages(documentId)?.toModel()
+            ?: error("文档不存在")
+        PdfExporter.export(context, document)
+    }
+
+    private fun DocumentWithPages.toModel(): ScanDocument = ScanDocument(
+        id = document.id,
+        title = document.title,
+        createdAt = document.createdAt,
+        updatedAt = document.updatedAt,
+        pages = pages.sortedBy { it.orderIndex }.map { it.toModel() }
+    )
+
+    private fun PageEntity.toModel(): ScanPage = ScanPage(
+        id = id,
+        documentId = documentId,
+        imagePath = imagePath,
+        orderIndex = orderIndex,
+        filter = runCatching { PageFilter.valueOf(filter) }.getOrDefault(PageFilter.ORIGINAL)
+    )
+}

@@ -581,15 +581,128 @@ Android 自带的 `PdfDocument` **不支持文本层**（只能画位图），�
 1. **坐标系**：PDF 原点在左下角，单位是 pt（1/72 英寸）；Bitmap 和 OCR 坐标都是左上原点像素。转换公式 `pdfY = pageHeight - pixelY * (pageHeight / imageHeight)`。
 2. **中文字体**：必须嵌入 TTF，且要子集化，否则一个完整中文字体 10MB+ 会让 PDF 暴涨。
 
-## 13. 逆向覆盖范围小结
+## 13. 增强 / 调色流水线
+
+### 13.1 落盘后的固定顺序
+
+拍照或裁剪完成后，`ISImageEnhanceHandler` 按固定顺序处理一页，中间结果都放在同一个 imageStruct 上：
+
+```
+decode / trim-dewarp（含旋转处理）
+   ↓ 页面场景分类（OctopusClassifier）→ PageSceneResult
+   ↓ 增强 enhanceImageS（仅 getEnhanceIndex(mode) > 0 时）
+   ↓ rotateAndScaleImageS(struct, rotation, 1.0f)
+   ↓ adjustImageS(ctx, struct, brightness-50, contrast-50, detail)
+   ↓ encodeImageS（动态质量，见第 10 节）
+```
+
+| 步骤 | Java 入口 | native |
+|---|---|---|
+| 页面分类 | `ScannerUtils.getPageScene` | `OctopusClassifier.initSceneClassify/classifyImage` |
+| 增强 | `ScannerUtils.enhanceImageS` | `MagicEnhancer.*` 或 `ScannerEngine.enhanceImageS` |
+| 旋转 | `ScannerEngine.rotateAndScaleImageS` | libpagescanner |
+| 调色 | `ScannerEngine.adjustImageS` | libpagescanner |
+| 编码 | `ScannerEngine.encodeImageS` | libpagescanner（可走 mozjpeg 128 位） |
+
+细节：
+
+- 缩略图走同一顺序的轻量分支（`ISImageEnhanceHandler` 858 行附近），大小图共用一个线程上下文。
+- `brightness` 默认 50、`contrast` 默认 50、`detail` 默认 100；三者全默认时跳过 adjust，避免无谓损失。
+- `adjustImageS` 收到的是**相对值**：`brightness - 50`、`contrast - 50`，而 `detail` 原样传入。
+- `rotation` 为 0 才跳过旋转；旋转与裁剪的顺序可以互换，代码里按 `rotation % 90 == 0` 分支处理。
+- `ImageProgressClient` 依次上报 `enhance_image → rotate_scale_image → adjust_image → encode_image`，单步超时阈值默认 4500ms（`ImageScannerEngine.OoO8()`）。
+
+### 13.2 增强分派规则
+
+`ScannerUtils.enhanceImageS(...)`（1222 行）才是真正的分派点，不是简单地把 mode 透传给引擎：
+
+| enhanceMode | 实际调用 | 说明 |
+|---:|---|---|
+| -10 | `MagicEnhancer.deshadowImagePtr(ptr, shadowType)` / `deshadowBitmap(bitmap, shadowType)` | 普通去阴影，shadowType 来自预分类 |
+| -11 | `deshadowImagePtrNew` / `deshadowImagePtr2(ptr, shadowType, sessionId)` | 魔法去阴影，必须带 sessionId |
+| 110 | `ImageProcessor.ReflectBinaryColorShiftBitmap(bitmap, 1)` | 票据反色，只有 Bitmap 通道有实现 |
+| -12 | 不在此处理，`SuperFilterEngine` 提前拦截 | 超清滤镜 |
+| 其他 | `ScannerEngine.enhanceImageS(ctx, struct, mode)` | 像素级滤镜（魔法/灰度/黑白/彩色…） |
+
+`-11` 的 shadowType 规则与 `-10` 不同：`smallImage ? 1 : 3`，即小图按"默认"、大图按"魔法"处理；`-10` 则使用 `classifyShadowType` 的 1~5 分类结果。
+
+### 13.3 新旧去阴影模型开关
+
+`ScannerPreferenceHelper.isUsingNewMagicDeShadow()`：
+
+```java
+int level = PreferenceHelper.OOo88OOo();      // 设备档位
+return level != 2 && (level == 3 || AppConfigJsonUtils.enhance_with_sharpen == 1);
+```
+
+- 为 true：走 `*New` 系列（`deshadowImagePtrNew` / `deshadowBitmapNew`），并从新模型 session 池取 id；
+- 为 false：走 `deshadowImagePtr2` / `deshadowBitmap2`，用普通 session 池；
+- session 必须成对释放（`m310010000OOO` / `m31012oOO8O8`），否则并发增强会互相抢模型；
+- 低端机档位为 2 时强制关闭新模型，说明新模型对内存/算力有硬性要求。
+
+### 13.4 页面场景分类
+
+- 入口 `OctopusClassifier.initSceneClassify(cpuCount)` → 回调里 `classifyImage(sessionId)` → `resId`
+- 封装成 `PageSceneResult(resId, costTime, result)`，内置错误码：`-1000` 失败、`-998` 无需分类、`-999` 等待中
+- 用途：拍照后分类、OCR 自动命名（`OcrRenameManager` + `getNameProposal`）、决定默认滤镜
+- 模型不随 APK 发布，属于按需下载资源
+
+### 13.5 超清滤镜（-12）
+
+- 优先服务端：`SuperFilterEngine.saveSuperFilterImage` 上传原图，回包直接写回本地文件
+- 本地兜底：`ScannerUtils.saveSuperFilterLocal` → `MagicEnhancer.ImageSilverBulletFile(src, dst, 1, flag, 1)`
+- 返回值：`0` 成功、`1` 无网络、`2` 回包写入失败、`3` 请求异常/超时、`4` 额度用尽（HTTP 406 + 余额错误码）
+- 服务端失败会递归回退到普通增强，不会让整页处理失败
+- 上传前按 `JPEGCompressFactorUtil` 压到质量阈值（无配置时 75），并用 `ExifUtil` 检查 EXIF 质量，避免重复压缩
+
+### 13.6 同批 so 里的其他能力
+
+| API | 用途 |
+|---|---|
+| `ImageProcessor.deblurPtr/Bitmap/File` | 去模糊 |
+| `ImageProcessor.getEdgeBitmap/File(threshold=40, mode=2, int[4], int[4])` | 高光/边线检测（票据左右边、白板边） |
+| `MagicEnhancer.fingerDetect*` | 手指遮挡检测 |
+| `MagicEnhancer.zawuDetect*(阈值 0.2)` | 杂物/污渍检测 |
+| `MagicEnhancer.MoireMaskExtract*` | 摩尔纹掩码提取 |
+| `Enhance4DraftEngine.enhanceImageS(ptr)` | 预览草稿增强；支持 YUV420SP(6/7)、RGBA(3)、GRAY(4)、RGB888(8) |
+| `ImageProcessor.mosaic*` | 马赛克（隐私遮挡） |
+| `ImageProcessor.ReflectBinaryColorShift*` | 二值反色（发票/黑板） |
+
+### 13.7 对 PocketScan 的落地建议
+
+按收益排序：
+
+1. **滤镜拆成"增强"和"去阴影"两个独立操作**：CamScanner 本来就是两个 native 入口，合并进一个枚举会导致参数语义混乱。
+2. **魔法增强（等效 17）**：灰世界白平衡 + CLAHE（clip 2.0~3.0）+ 轻度 unsharp mask，OpenCV 约 40 行。
+3. **黑白（等效 19）**：不要只用全局 Otsu，改用 `adaptiveThreshold`（块 31~51、C 10~15）+ 3×3 中值去椒盐，再按纸张亮度决定是否反色。
+4. **去阴影（等效 -10）**：取亮通道 → 大核高斯/形态学闭运算估背景 → 原图除以背景再拉伸；背景估计核必须大于文字间距。
+5. **调色**：把 `brightness/contrast/detail` 映射到 `convertScaleAbs` + `unsharp mask`，默认不调，避免二次劣化。
+6. **不做超清滤镜**：服务端闭源，本地 `ImageSilverBullet` 也是模型，投入产出比低。
+7. **页面分类用启发式即可**：横竖线占比判表格、文字行数判文档、颜色数判 PPT，只用于自动命名/默认滤镜，不做硬判断。
+
+### 13.8 PocketScan 的实现
+
+按上面的建议落地在 [PhotoEnhancer.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/imaging/PhotoEnhancer.kt)：
+
+| 滤镜 | 流程 |
+|---|---|
+| 魔法增强 | 灰世界白平衡 → LAB 亮度通道 CLAHE（clip 2.5、8×8）→ 反锐化掩模（1.35 / σ=1.2） |
+| 黑白 | 灰度 → 3×3 中值去噪 → 高斯自适应阈值（块 51、C 12） |
+
+- 统一先把长边压到 1600 再处理，完成后还原原始尺寸，避免大图在手机上耗时过长；
+- 与 [ShadowRemover.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/imaging/ShadowRemover.kt) 保持独立，对应 CamScanner "增强"与"去阴影"两个入口；
+- 编辑器预览仍用 ColorMatrix 近似，真正处理在保存时执行。
+
+## 14. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
 | 边框检测（Java + native） | 完整 | 5、7 |
 | 实时检测 + 自动拍摄 | 完整 | 5 |
 | 裁剪/透视/去弯 | 完整（含模型判定） | 9 |
-| 增强/滤镜 | 完整 | 3 |
-| 去阴影 | 完整 | 3、8 |
+| 增强/滤镜编排与分派 | 完整（含超清滤镜降级） | 3、13 |
+| 去阴影 | 完整（含新旧模型开关） | 3、13 |
+| 页面场景分类 | 接口与调用链完整，模型不可复用 | 13.4 |
 | 拍摄质量检测 | 完整 | 8 |
 | 图片编码质量 | 完整 | 10 |
 | OCR | 接口与架构完整，模型不可复用 | 11 |

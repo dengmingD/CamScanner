@@ -61,6 +61,7 @@ import com.example.pocketscan.core.data.DocumentRepository
 import com.example.pocketscan.core.imaging.AutoCropCache
 import com.example.pocketscan.core.imaging.CurveRectifier
 import com.example.pocketscan.core.imaging.DocumentEdgeDetector
+import com.example.pocketscan.core.imaging.PhotoEnhancer
 import com.example.pocketscan.core.imaging.ShadowRemover
 import com.example.pocketscan.core.model.PageFilter
 import kotlinx.coroutines.Dispatchers
@@ -362,7 +363,9 @@ private fun renderCropped(
     // 透视矫正后把弯曲的左右边缘拉直
     val rectified = CurveRectifier.rectify(output)
     if (rectified !== output) output.recycle()
-    return applyFilter(rectified, filter)
+    val filtered = applyFilter(rectified, filter)
+    if (filtered !== rectified) rectified.recycle()
+    return filtered
 }
 
 /**
@@ -389,26 +392,9 @@ private val DESHADOW_PREVIEW_MATRIX = floatArrayOf(
 
 private fun applyFilter(bitmap: Bitmap, filter: PageFilter): Bitmap = when (filter) {
     PageFilter.ORIGINAL -> bitmap
-    PageFilter.GRAYSCALE -> applyColorMatrix(
-        bitmap,
-        android.graphics.ColorMatrix().apply { setSaturation(0f) }
-    )
-    PageFilter.MAGIC -> applyColorMatrix(bitmap, android.graphics.ColorMatrix(MAGIC_MATRIX))
+    PageFilter.GRAYSCALE -> PhotoEnhancer.binarize(bitmap)
+    PageFilter.MAGIC -> PhotoEnhancer.enhanceMagic(bitmap)
     PageFilter.DESHADOW -> ShadowRemover.removeShadow(bitmap)
-}
-
-private fun applyColorMatrix(bitmap: Bitmap, matrix: android.graphics.ColorMatrix): Bitmap {
-    val output = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
-    AndroidCanvas(output).drawBitmap(
-        bitmap,
-        0f,
-        0f,
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            colorFilter = android.graphics.ColorMatrixColorFilter(matrix)
-        }
-    )
-    if (output !== bitmap) bitmap.recycle()
-    return output
 }
 
 private fun PageFilter.toComposeColorFilter(): ColorFilter? = when (this) {

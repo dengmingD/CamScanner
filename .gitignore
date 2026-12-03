@@ -23,3 +23,7 @@ scanner-app/local.properties
 # OS
 .DS_Store
 Thumbs.db
+
+# OCR 模型（体积大，用 scanner-app/tools/download_ocr_models.ps1 获取）
+scanner-app/app/src/main/assets/ocr/*.onnx
+scanner-app/app/src/main/assets/ocr/keys.txt

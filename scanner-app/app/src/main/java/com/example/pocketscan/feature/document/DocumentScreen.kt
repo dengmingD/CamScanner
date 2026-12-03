@@ -1,5 +1,7 @@
 package com.example.pocketscan.feature.document
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -18,11 +20,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.TextSnippet
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -36,6 +43,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -55,7 +63,10 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.pocketscan.core.data.DocumentRepository
 import com.example.pocketscan.core.model.ScanPage
+import com.example.pocketscan.core.ocr.OcrEngine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -72,6 +83,8 @@ fun DocumentScreen(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var isExporting by remember { mutableStateOf(false) }
+    var isRecognizing by remember { mutableStateOf(false) }
+    var ocrResult by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -87,6 +100,46 @@ fun DocumentScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = {
+                            val pages = document?.pages ?: return@IconButton
+                            if (pages.isEmpty()) return@IconButton
+                            scope.launch {
+                                isRecognizing = true
+                                val text = withContext(Dispatchers.Default) {
+                                    buildString {
+                                        pages.forEachIndexed { index, page ->
+                                            val bitmap = repository.loadPageBitmap(page.id)
+                                                ?: return@forEachIndexed
+                                            val lines = OcrEngine.recognize(context, bitmap)
+                                            bitmap.recycle()
+                                            if (isNotEmpty()) append("\n\n")
+                                            if (pages.size > 1) append("— 第 ${index + 1} 页 —\n")
+                                            append(lines.joinToString("\n") { it.text })
+                                        }
+                                    }
+                                }
+                                isRecognizing = false
+                                if (text.isBlank()) {
+                                    snackbar.showSnackbar("未识别到文字")
+                                } else {
+                                    ocrResult = text
+                                }
+                            }
+                        },
+                        enabled = !isRecognizing && !document?.pages.isNullOrEmpty()
+                    ) {
+                        if (isRecognizing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(Icons.Outlined.TextSnippet, contentDescription = "识别文字")
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -166,6 +219,38 @@ fun DocumentScreen(
                 }
             }
         }
+    }
+
+    val result = ocrResult
+    if (result != null) {
+        AlertDialog(
+            onDismissRequest = { ocrResult = null },
+            title = { Text("识别结果") },
+            text = {
+                SelectionContainer {
+                    Text(
+                        text = result,
+                        modifier = Modifier.verticalScroll(rememberScrollState())
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                        as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("OCR 结果", result))
+                    ocrResult = null
+                    scope.launch { snackbar.showSnackbar("已复制到剪贴板") }
+                }) {
+                    Text("复制")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { ocrResult = null }) {
+                    Text("关闭")
+                }
+            }
+        )
     }
 }
 

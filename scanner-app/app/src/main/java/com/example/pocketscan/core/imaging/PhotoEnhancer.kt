@@ -1,6 +1,10 @@
 package com.example.pocketscan.core.imaging
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.util.Log
 import org.opencv.android.Utils
 import org.opencv.core.Core
@@ -38,6 +42,30 @@ object PhotoEnhancer {
         applyGrayWorldWhiteBalance(rgb)
         applyClahe(rgb)
         applyUnsharpMask(rgb)
+    }
+
+    /** 对比度（0.5~2.0）与亮度（-60~80）微调，作用于滤镜之后。 */
+    fun adjust(source: Bitmap, contrast: Float, brightness: Float): Bitmap {
+        if (contrast == 1f && brightness == 0f) return source
+        val offset = (1f - contrast) * 128f + brightness
+        val matrix = ColorMatrix(
+            floatArrayOf(
+                contrast, 0f, 0f, 0f, offset,
+                0f, contrast, 0f, 0f, offset,
+                0f, 0f, contrast, 0f, offset,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        Canvas(output).drawBitmap(
+            source,
+            0f,
+            0f,
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                colorFilter = ColorMatrixColorFilter(matrix)
+            }
+        )
+        return output
     }
 
     /**

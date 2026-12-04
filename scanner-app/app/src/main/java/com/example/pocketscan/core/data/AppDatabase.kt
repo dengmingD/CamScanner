@@ -23,7 +23,9 @@ data class DocumentEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val title: String,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    /** 逗号分隔的标签，用于首页筛选。 */
+    val tags: String = ""
 )
 
 @Entity(
@@ -45,7 +47,9 @@ data class PageEntity(
     val orderIndex: Int,
     val filter: String = "ORIGINAL",
     /** OCR 识别结果缓存，图片变更时清空。 */
-    val ocrText: String = ""
+    val ocrText: String = "",
+    /** 软删除时间戳；为空表示正常页面。 */
+    val deletedAt: Long? = null
 )
 
 data class DocumentWithPages(
@@ -119,11 +123,29 @@ interface DocumentDao {
     @Query("UPDATE documents SET title = :title, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateDocument(id: Long, title: String, updatedAt: Long)
 
+    @Query("UPDATE documents SET tags = :tags, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateDocumentTags(id: Long, tags: String, updatedAt: Long)
+
     @Query("UPDATE documents SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touchDocument(id: Long, updatedAt: Long)
 
     @Query("UPDATE pages SET orderIndex = orderIndex + 1 WHERE documentId = :documentId AND orderIndex > :orderIndex")
     suspend fun shiftPageOrders(documentId: Long, orderIndex: Int)
+
+    @Query("UPDATE pages SET orderIndex = :orderIndex WHERE id = :pageId")
+    suspend fun updatePageOrder(pageId: Long, orderIndex: Int)
+
+    @Query("UPDATE pages SET deletedAt = :timestamp WHERE id = :pageId")
+    suspend fun markPageDeleted(pageId: Long, timestamp: Long)
+
+    @Query("UPDATE pages SET deletedAt = NULL WHERE id = :pageId")
+    suspend fun restorePage(pageId: Long)
+
+    @Query("SELECT * FROM pages WHERE documentId = :documentId AND deletedAt IS NOT NULL ORDER BY deletedAt DESC")
+    suspend fun getDeletedPages(documentId: Long): List<PageEntity>
+
+    @Query("DELETE FROM pages WHERE id = :pageId")
+    suspend fun purgePage(pageId: Long)
 
     @Query("SELECT * FROM receipts WHERE documentId = :documentId ORDER BY pageId")
     suspend fun getReceipts(documentId: Long): List<ReceiptEntity>
@@ -137,7 +159,7 @@ interface DocumentDao {
 
 @Database(
     entities = [DocumentEntity::class, PageEntity::class, ReceiptEntity::class],
-    version = 3,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -174,6 +196,20 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     "CREATE INDEX IF NOT EXISTS `index_receipts_documentId` ON `receipts` (`documentId`)"
                 )
+            }
+        }
+
+        /** v3 → v4：页面表新增软删除时间列，支持最近删除。 */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pages ADD COLUMN deletedAt INTEGER")
+            }
+        }
+
+        /** v4 → v5：文档表新增标签列。 */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE documents ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
             }
         }
     }

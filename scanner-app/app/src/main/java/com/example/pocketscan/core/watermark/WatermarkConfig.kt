@@ -11,7 +11,7 @@ data class WatermarkConfig(
     val text: String,
     val position: WatermarkPosition = WatermarkPosition.CENTER,
     /** 0.1 ~ 1.0 */
-    val alpha: Float = 0.35f,
+    val alpha: Float = 0.25f,
     /** 文字大小相对页面宽度的比例 */
     val textSizeRatio: Float = 0.05f,
     val color: Int = 0xFF000000.toInt(),

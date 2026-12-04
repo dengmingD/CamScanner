@@ -65,7 +65,7 @@ fun WatermarkDialog(
     }
     var text by remember { mutableStateOf(defaultText) }
     var position by remember { mutableStateOf(WatermarkPosition.CENTER) }
-    var alpha by remember { mutableStateOf(0.35f) }
+    var alpha by remember { mutableStateOf(0.25f) }
     var sizeRatio by remember { mutableStateOf(0.05f) }
     var color by remember { mutableStateOf(COLOR_OPTIONS.first().second) }
     var tiled by remember { mutableStateOf(false) }

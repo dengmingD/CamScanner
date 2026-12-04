@@ -7,35 +7,57 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import androidx.compose.material.icons.outlined.FlashAuto
+import androidx.compose.material.icons.outlined.FlashOff
+import androidx.compose.material.icons.outlined.FlashOn
+import androidx.compose.material.icons.outlined.Highlight
+import androidx.compose.material.icons.outlined.GridOn
+import androidx.compose.material.icons.outlined.Straighten
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -46,6 +68,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,23 +80,37 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.pocketscan.core.camera.CaptureSettings
 import com.example.pocketscan.core.data.DocumentRepository
 import com.example.pocketscan.core.imaging.AutoCropCache
 import com.example.pocketscan.core.imaging.DocumentEdgeDetector
 import com.example.pocketscan.core.imaging.IdCardComposer
 import com.example.pocketscan.core.imaging.QualityChecker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.roundToInt
+
+import com.example.pocketscan.core.model.PageFilter
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -81,7 +118,9 @@ fun CaptureScreen(
     repository: DocumentRepository,
     documentId: Long,
     onCaptured: (Long, Long) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    retakePageId: Long = -1L,
+    onRetaken: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner: LifecycleOwner = LocalLifecycleOwner.current
@@ -107,12 +146,55 @@ fun CaptureScreen(
     }
 
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var flashMode by remember { mutableStateOf(CaptureSettings.loadFlash(context)) }
+    var pixelKey by remember { mutableStateOf(CaptureSettings.loadPixelKey(context)) }
+    val pixelOptions = remember(hasPermission) {
+        if (hasPermission) CaptureSettings.pixelOptions(context) else emptyList()
+    }
+    val currentPixel = remember(pixelOptions, pixelKey) {
+        CaptureSettings.resolve(pixelOptions, pixelKey)
+    }
+    var pixelMenuExpanded by remember { mutableStateOf(false) }
+    var zoomValue by remember { mutableFloatStateOf(0f) }
+    var previewScale by remember { mutableFloatStateOf(1f) }
+    var previewOffset by remember { mutableStateOf(Offset.Zero) }
+    var previewAreaSize by remember { mutableStateOf(IntSize.Zero) }
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    var focusToken by remember { mutableStateOf(0) }
     var isSaving by remember { mutableStateOf(false) }
     var pendingBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var pendingIssue by remember { mutableStateOf<QualityChecker.Issue?>(null) }
     var idCardMode by remember { mutableStateOf(false) }
     var idFront by remember { mutableStateOf<Bitmap?>(null) }
     var idHasFront by remember { mutableStateOf(false) }
+    var showGrid by remember { mutableStateOf(false) }
+    var showLevel by remember { mutableStateOf(false) }
+    var tiltAngle by remember { mutableFloatStateOf(0f) }
+
+    // 水平仪：用重力传感器计算画面相对水平的倾角
+    DisposableEffect(showLevel) {
+        if (!showLevel) return@DisposableEffect onDispose { }
+        val sensorManager =
+            context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val sensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (sensorManager == null || sensor == null) {
+            return@DisposableEffect onDispose { }
+        }
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                val ax = event.values[0]
+                val ay = event.values[1]
+                tiltAngle = Math.toDegrees(
+                    atan2(ax.toDouble(), ay.toDouble())
+                ).toFloat()
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+        onDispose { sensorManager.unregisterListener(listener) }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -124,6 +206,23 @@ fun CaptureScreen(
     val saveCapture: (Bitmap) -> Unit = { rotated ->
         isSaving = true
         scope.launch {
+            if (retakePageId > 0) {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        repository.updatePageBitmap(
+                            retakePageId,
+                            rotated,
+                            PageFilter.ORIGINAL
+                        )
+                    }
+                }.onSuccess {
+                    isSaving = false
+                    onRetaken()
+                }.onFailure { error ->
+                    isSaving = false
+                    snackbar.showSnackbar(error.message ?: "重拍失败")
+                }
+            } else {
             runCatching {
                 val targetDocumentId = if (documentId > 0) {
                     documentId
@@ -147,6 +246,7 @@ fun CaptureScreen(
             }.onFailure { error ->
                 isSaving = false
                 snackbar.showSnackbar(error.message ?: "拍摄失败")
+            }
             }
         }
     }
@@ -198,6 +298,8 @@ fun CaptureScreen(
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            // TextureView 模式支持缩放/平移变换
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
     }
 
@@ -212,6 +314,61 @@ fun CaptureScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        val next = flashMode.next()
+                        flashMode = next
+                        CaptureSettings.saveFlash(context, next)
+                        scope.launch { snackbar.showSnackbar("闪光：${next.label}") }
+                    }) {
+                        Icon(
+                            imageVector = flashIcon(flashMode),
+                            contentDescription = "闪光：${flashMode.label}"
+                        )
+                    }
+                    IconButton(onClick = { showGrid = !showGrid }) {
+                        Icon(
+                            Icons.Outlined.GridOn,
+                            contentDescription = "网格线",
+                            tint = if (showGrid) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
+                    IconButton(onClick = { showLevel = !showLevel }) {
+                        Icon(
+                            Icons.Outlined.Straighten,
+                            contentDescription = "水平仪",
+                            tint = if (showLevel) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
+                    if (pixelOptions.isNotEmpty()) {
+                        Box {
+                            TextButton(onClick = { pixelMenuExpanded = true }) {
+                                Text(currentPixel?.label ?: "像素")
+                            }
+                            DropdownMenu(
+                                expanded = pixelMenuExpanded,
+                                onDismissRequest = { pixelMenuExpanded = false }
+                            ) {
+                                pixelOptions.forEach { option ->
+                                    DropdownMenuItem(
+                                        text = { Text("${option.label}  ${option.description}") },
+                                        onClick = {
+                                            CaptureSettings.savePixelKey(context, option.key)
+                                            pixelKey = option.key
+                                            pixelMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                     TextButton(onClick = {
                         if (idCardMode) {
                             idFront?.recycle()
@@ -253,19 +410,174 @@ fun CaptureScreen(
             } else {
                 AndroidView(
                     factory = { previewView },
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = previewScale,
+                            scaleY = previewScale,
+                            translationX = previewOffset.x,
+                            translationY = previewOffset.y
+                        )
                 )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onSizeChanged { previewAreaSize = it }
+                        .pointerInput(previewAreaSize, camera) {
+                            detectTapGestures(
+                                onDoubleTap = { point ->
+                                    focusPoint = point
+                                    focusToken++
+                                    val factory = previewView.meteringPointFactory
+                                    val meteringPoint = factory.createPoint(point.x, point.y)
+                                    camera?.cameraControl?.startFocusAndMetering(
+                                        FocusMeteringAction.Builder(
+                                            meteringPoint,
+                                            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                        ).setAutoCancelDuration(2, TimeUnit.SECONDS).build()
+                                    )
+                                }
+                            )
+                        }
+                        .pointerInput(previewAreaSize) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val newScale = (previewScale * zoom).coerceIn(1f, 5f)
+                                previewScale = newScale
+                                previewOffset = if (newScale <= 1.001f) {
+                                    Offset.Zero
+                                } else {
+                                    clampPreviewOffset(
+                                        previewOffset + pan,
+                                        newScale,
+                                        previewAreaSize
+                                    )
+                                }
+                                zoomValue = ((newScale - 1f) / 4f * 99f).coerceIn(0f, 99f)
+                            }
+                        }
+                )
+                focusPoint?.let { point ->
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            color = Color(0xFFFFEB3B),
+                            radius = 34.dp.toPx(),
+                            center = point,
+                            style = Stroke(width = 2.dp.toPx())
+                        )
+                        drawCircle(
+                            color = Color(0xFFFFEB3B),
+                            radius = 4.dp.toPx(),
+                            center = point
+                        )
+                    }
+                }
+                if (showGrid) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val color = Color.White.copy(alpha = 0.35f)
+                        val stroke = 1.dp.toPx()
+                        for (i in 1..2) {
+                            val x = size.width * i / 3f
+                            val y = size.height * i / 3f
+                            drawLine(color, Offset(x, 0f), Offset(x, size.height), stroke)
+                            drawLine(color, Offset(0f, y), Offset(size.width, y), stroke)
+                        }
+                    }
+                }
+                if (showLevel) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val leveled = abs(tiltAngle) < 1.5f
+                        val color = if (leveled) Color(0xFF00E676) else Color.White
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val half = size.width * 0.32f
+                        rotate(degrees = tiltAngle, pivot = center) {
+                            drawLine(
+                                color = color,
+                                start = Offset(center.x - half, center.y),
+                                end = Offset(center.x + half, center.y),
+                                strokeWidth = 2.dp.toPx()
+                            )
+                            drawLine(
+                                color = color,
+                                start = Offset(center.x, center.y - 16.dp.toPx()),
+                                end = Offset(center.x, center.y + 16.dp.toPx()),
+                                strokeWidth = 2.dp.toPx()
+                            )
+                        }
+                    }
+                }
+                LaunchedEffect(focusToken) {
+                    if (focusPoint != null) {
+                        delay(700)
+                        focusPoint = null
+                    }
+                }
                 if (idCardMode) {
                     IdCardGuideOverlay(hasFront = idHasFront)
                 }
-                LaunchedEffect(Unit) {
-                    bindCamera(context, lifecycleOwner, previewView) {
-                        imageCapture = it
+                LaunchedEffect(hasPermission, currentPixel) {
+                    if (!hasPermission) return@LaunchedEffect
+                    bindCamera(context, lifecycleOwner, previewView, currentPixel) { capture, cam ->
+                        imageCapture = capture
+                        camera = cam
+                    }
+                }
+                LaunchedEffect(camera) {
+                    zoomValue = 0f
+                    previewScale = 1f
+                    previewOffset = Offset.Zero
+                }
+                LaunchedEffect(camera, flashMode) {
+                    camera?.cameraControl?.enableTorch(flashMode == CaptureSettings.Flash.TORCH)
+                }
+                LaunchedEffect(imageCapture, flashMode) {
+                    imageCapture?.flashMode = when (flashMode) {
+                        CaptureSettings.Flash.OFF -> ImageCapture.FLASH_MODE_OFF
+                        CaptureSettings.Flash.AUTO -> ImageCapture.FLASH_MODE_AUTO
+                        CaptureSettings.Flash.ON -> ImageCapture.FLASH_MODE_ON
+                        CaptureSettings.Flash.TORCH -> ImageCapture.FLASH_MODE_OFF
+                    }
+                }
+                if (camera != null) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 112.dp)
+                            .width(260.dp)
+                            .background(Color(0x99000000), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "×%.1f", previewScale),
+                            color = Color.White
+                        )
+                        Slider(
+                            value = zoomValue,
+                            onValueChange = { value ->
+                                zoomValue = value
+                                val scale = 1f + value / 99f * 4f
+                                previewScale = scale
+                                previewOffset = if (scale <= 1.001f) {
+                                    Offset.Zero
+                                } else {
+                                    clampPreviewOffset(
+                                        previewOffset,
+                                        scale,
+                                        previewAreaSize
+                                    )
+                                }
+                            },
+                            valueRange = 0f..99f,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
                 Button(
                     onClick = {
                         val capture = imageCapture ?: return@Button
+                        val captureScale = previewScale
+                        val captureOffset = previewOffset
+                        val captureArea = previewAreaSize
                         isSaving = true
                         capture.takePicture(
                             ContextCompat.getMainExecutor(context),
@@ -277,15 +589,21 @@ fun CaptureScreen(
                                     scope.launch {
                                         runCatching {
                                             val rotated = rotateBitmap(bitmap, rotation)
+                                            val framed = cropToPreview(
+                                                bitmap = rotated,
+                                                scale = captureScale,
+                                                offset = captureOffset,
+                                                viewSize = captureArea
+                                            )
                                             // 画质检查：命中模糊/反光时不直接保存，先问用户
                                             val issue = withContext(Dispatchers.Default) {
-                                                QualityChecker.check(rotated)
+                                                QualityChecker.check(framed)
                                             }
                                             if (issue == null) {
-                                                handleCaptured(rotated)
+                                                handleCaptured(framed)
                                             } else {
                                                 isSaving = false
-                                                pendingBitmap = rotated
+                                                pendingBitmap = framed
                                                 pendingIssue = issue
                                             }
                                         }.onFailure { error ->
@@ -414,28 +732,56 @@ private fun bindCamera(
     context: Context,
     lifecycleOwner: LifecycleOwner,
     previewView: PreviewView,
-    onReady: (ImageCapture) -> Unit
+    pixel: CaptureSettings.PixelOption?,
+    onReady: (ImageCapture, Camera) -> Unit
 ) {
     val providerFuture = ProcessCameraProvider.getInstance(context)
     providerFuture.addListener({
         runCatching {
             val provider = providerFuture.get()
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
-            val capture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            val preview = Preview.Builder()
+                .setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .build()
+                )
                 .build()
+                .also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+            val captureBuilder = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            pixel?.let { option ->
+                captureBuilder.setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                option.size,
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                            )
+                        )
+                        .build()
+                )
+            }
+            val capture = captureBuilder.build()
             provider.unbindAll()
-            provider.bindToLifecycle(
+            val camera = provider.bindToLifecycle(
                 lifecycleOwner,
                 CameraSelector.DEFAULT_BACK_CAMERA,
                 preview,
                 capture
             )
-            onReady(capture)
+            onReady(capture, camera)
         }
     }, ContextCompat.getMainExecutor(context))
+}
+
+private fun flashIcon(mode: CaptureSettings.Flash): ImageVector = when (mode) {
+    CaptureSettings.Flash.OFF -> Icons.Outlined.FlashOff
+    CaptureSettings.Flash.AUTO -> Icons.Outlined.FlashAuto
+    CaptureSettings.Flash.ON -> Icons.Outlined.FlashOn
+    CaptureSettings.Flash.TORCH -> Icons.Outlined.Highlight
 }
 
 private fun rotateBitmap(bitmap: Bitmap, degrees: Int): Bitmap {
@@ -452,4 +798,45 @@ private fun rotateBitmap(bitmap: Bitmap, degrees: Int): Bitmap {
     )
     if (rotated !== bitmap) bitmap.recycle()
     return rotated
+}
+
+/** 把拖拽偏移限制在放大后可移动的范围内，避免预览出现黑边。 */
+private fun clampPreviewOffset(
+    offset: Offset,
+    scale: Float,
+    viewSize: IntSize
+): Offset {
+    if (viewSize.width <= 0 || viewSize.height <= 0) return Offset.Zero
+    val maxX = viewSize.width * (scale - 1f) / 2f
+    val maxY = viewSize.height * (scale - 1f) / 2f
+    return Offset(
+        x = offset.x.coerceIn(-maxX, maxX),
+        y = offset.y.coerceIn(-maxY, maxY)
+    )
+}
+
+/** 按预览的缩放与平移裁切拍摄结果，保证保存内容与取景一致。 */
+private fun cropToPreview(
+    bitmap: Bitmap,
+    scale: Float,
+    offset: Offset,
+    viewSize: IntSize
+): Bitmap {
+    if (scale <= 1.001f || viewSize.width <= 0 || viewSize.height <= 0) return bitmap
+    val cropWidth = (bitmap.width / scale).roundToInt().coerceAtLeast(1)
+    val cropHeight = (bitmap.height / scale).roundToInt().coerceAtLeast(1)
+    if (cropWidth >= bitmap.width && cropHeight >= bitmap.height) return bitmap
+
+    val shiftX = offset.x / viewSize.width * cropWidth
+    val shiftY = offset.y / viewSize.height * cropHeight
+    val left = (bitmap.width / 2f - shiftX - cropWidth / 2f)
+        .roundToInt()
+        .coerceIn(0, bitmap.width - cropWidth)
+    val top = (bitmap.height / 2f - shiftY - cropHeight / 2f)
+        .roundToInt()
+        .coerceIn(0, bitmap.height - cropHeight)
+
+    val cropped = Bitmap.createBitmap(bitmap, left, top, cropWidth, cropHeight)
+    if (cropped !== bitmap) bitmap.recycle()
+    return cropped
 }

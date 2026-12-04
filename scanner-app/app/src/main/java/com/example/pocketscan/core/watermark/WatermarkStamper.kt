@@ -4,12 +4,14 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
+import kotlin.math.hypot
 import kotlin.math.max
 
 /** 把文字水印合成到页面位图，返回新位图（输入不被修改）。 */
 object WatermarkStamper {
 
     private const val MARGIN_RATIO = 0.04f
+    private const val TILED_ROTATION_DEGREES = -30f
 
     fun stamp(page: Bitmap, config: WatermarkConfig): Bitmap {
         val text = config.text.trim()
@@ -64,17 +66,26 @@ object WatermarkStamper {
 
     private fun drawTiled(canvas: Canvas, paint: Paint, text: String, width: Int, height: Int) {
         val textWidth = paint.measureText(text)
-        val stepX = textWidth + paint.textSize * 2f
-        val stepY = paint.textSize * 4f
-        val startX = -textWidth / 2f
-        var y = stepY
-        while (y < height + stepY) {
-            var x = startX
-            while (x < width) {
+        val stepX = textWidth + paint.textSize * 3f
+        val stepY = paint.textSize * 5f
+        val centerX = width / 2f
+        val centerY = height / 2f
+        val radius = hypot(width.toFloat(), height.toFloat()) / 2f + stepX
+
+        canvas.save()
+        canvas.rotate(TILED_ROTATION_DEGREES, centerX, centerY)
+        var row = 0
+        var y = centerY - radius
+        while (y <= centerY + radius) {
+            val stagger = if (row % 2 == 0) 0f else stepX / 2f
+            var x = centerX - radius - stagger
+            while (x <= centerX + radius) {
                 canvas.drawText(text, x, y, paint)
                 x += stepX
             }
             y += stepY
+            row++
         }
+        canvas.restore()
     }
 }

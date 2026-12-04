@@ -1350,14 +1350,45 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | 环节 | 做法 |
 |---|---|
 | 入口 | 编辑器顶栏"水印"按钮 |
-| 配置 | 文字（默认当天日期）、九宫格位置、透明度 10%~100%、字号 2%~12% 页宽、黑/灰/红/蓝、是否平铺 |
-| 合成 | `WatermarkStamper.stamp` 复制 ARGB 页面后绘制；平铺按"文字宽度 + 2 倍字号"横向、4 倍字号纵向重复 |
+| 配置 | 文字（默认当天日期）、九宫格位置、透明度 10%~100%（默认 25%）、字号 2%~12% 页宽、黑/灰/红/蓝、是否平铺 |
+| 合成 | `WatermarkStamper.stamp` 复制 ARGB 页面后绘制；单次水印按九宫格定位；平铺时围绕页面中心旋转 -30°，按"文字宽度 + 3 倍字号"横向、"5 倍字号"纵向重复，并隔行错位半步 |
 | 顺序 | 先水印、后签名，再写库；保存后清除水印配置 |
 
 - 代码：[WatermarkDialog.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/feature/editor/WatermarkDialog.kt)、[WatermarkStamper.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/watermark/WatermarkStamper.kt)；
-- 真机验证：1200×1600 白页使用默认配置（居中、35% 不透明、5% 字号）保存后，页面中心区域深色像素 1.04%、整页 0.25%，肉眼仅见中部日期文字；页面尺寸不变；
+- 真机验证：
+  - 单次水印：1200×1600 白页使用默认居中、5% 字号保存后，页面中心区域深色像素 1.04%、整页 0.25%，肉眼仅见中部日期文字；页面尺寸不变；
+  - 斜向平铺：2160×2880 实拍页开启"平铺整页"、25% 不透明度、5% 字号，保存后水印呈 -30° 斜向分布、行列间距均匀，未出现水平密网；测试后已恢复原页面与数据库；
 - 局限：位置只有九宫格、不支持旋转/拖动；水印只在保存时合成，不单独存档；由于 PDF/长图都基于页面图片，导出会自然带上水印；
 - 已知问题（本轮发现、未修）：空白页选择"去阴影"滤镜保存会在页面右侧产生一条黑色弧带，属于既有 DESHADOW 实现的问题，与水印无关。
+
+### 21.6 PocketScan 的手写标注
+
+| 环节 | 做法 |
+|---|---|
+| 入口 | 编辑器顶栏"手写"按钮（画笔图标） |
+| 工具 | 画笔、荧光笔（半透明加粗）、橡皮擦（整笔擦除）、涂白、直线、箭头、矩形、椭圆、马赛克、马赛克框、便签、序号、文字、选择 |
+| 便签 | 点击画面插入圆角便签：背景色取当前颜色、文字黑色，尺寸按字号（细/中/粗）与文本长度自适应；支持多行文本，行高 1.2 倍字号、框高随行数增长；再次点击可编辑文字，可直接拖动；保存时先画 92% 不透明圆角背景再逐行压文字 |
+| 序号 | 点"序号"后点击画面插入带数字的圆形标记：白色描边底 + 当前颜色实心圆 + 白色粗体数字，直径取 3 倍线宽；编号按画面已有最大序号 +1 自动递增；预览与保存用同一套圆心/字号/基线参数，随其他笔迹一起压平；支持撤销/重做与选择工具移动 |
+| 涂白 | 以 6 倍线宽的白色不透明笔迹覆盖画面（用于抹掉印刷内容），预览与保存均为纯白 `FREEHAND` 笔迹 |
+| 选择 | 点击按线宽命中最近笔迹并显示蓝色虚线选框；单指拖动整体移动；双指围绕两指中心缩放/旋转（线宽随笔迹缩放，文字/便签只缩放不旋转）；直线/箭头/矩形/椭圆/马赛克框选中后显示两端圆点，可直接拖动端点调整；松手写入撤销栈；该模式下"清空"替换为"删除"，删除选中笔迹并支持撤销 |
+| 文字 | 点"文字"后点击画面记录落点坐标并弹出输入框，确认后生成 `Stroke(shape=TEXT, text=...)`；支持多行（按 `\n` 拆分，行高 1.2 倍字号）；预览用 `drawIntoCanvas` + `nativeCanvas.drawText` 逐行绘制，保存时由 `StrokeStamper` 用 Android Paint 按 `width * widthScale` 作字号逐行绘制；再次点击已有文字（字形框命中）进入"编辑文字"，保留原位置/颜色/字号并替换文本；在文字工具下直接拖动文字可移动位置，松手写入撤销栈 |
+| 马赛克 | 笔刷涂抹生成 `Stroke(shape=MOSAIC)`，矩形拖拽生成 `Stroke(shape=MOSAIC_RECT)`，预览分别为半透明灰带与灰框；保存时 `StrokeStamper.applyMosaic` 先用裁剪四角透视矩阵把笔迹画成蒙版，再按块取平均色回填蒙版覆盖像素；块大小笔刷按笔宽、选区按短边 6% 自适应，可选择颗粒细/中/粗（×0.6/×1/×1.8），统一限制在 10~64px |
+| 形状 | 矩形/椭圆支持"描边/填充"切换；填充预览与保存均用 43% 透明度（`Paint.alpha=110`），避免完全遮挡底图；直线/箭头/矩形/椭圆支持"实线/虚线"，虚线间隔按 2 倍线宽自适应 |
+| 字体 | 文字工具支持默认/衬线（`Typeface.SERIF`）/等宽（`Typeface.MONOSPACE`），预览与保存使用同一字体；点击命中框也按对应字体测量宽度 |
+| 返回保护 | 有未保存的笔迹、签名或水印时，顶栏返回键与系统返回键都会弹出"放弃标注？"确认，可继续编辑或放弃 |
+| 压感 | 画笔采集 `PointerInputChange.pressure`，仅当整条笔迹压力存在差异时按段变宽（0.3~1.8 倍线宽）；无压感设备或恒定压力自动回退统一线宽 |
+| 角度吸附 | 直线/箭头绘制时按起点计算角度，与 45° 倍数（0°/45°/90°…）偏差 ≤8° 时吸附到该角度，吸附后保持笔迹长度不变，便于画水平、竖直与正交线 |
+| 笔迹平滑 | 自由笔迹（画笔/荧光/涂白等）预览与保存统一改用二次贝塞尔：以相邻采样点中点为终点、原始采样点为控制点，消除稀疏采样或慢速拖动产生的折角；压感模式仍按分段直线绘制 |
+| 配置 | 7 个常用色 + "调色"扩展色板（12 色，可覆盖常用色以外的选择）；颜色行横向滚动、撤销/重做固定在右侧；细/中/粗三档线宽 + "线宽"弹窗自定义 1~24dp 连续滑块（第三行横向滚动，行尾固定清空/删除与"完成手写"）；支持撤销/重做、清空 |
+| 交互 | 进入手写模式后，图片区域由手势层接收拖拽，实时绘制笔迹；裁剪四角拖动暂停 |
+| 缩放 | 非手写模式支持双指 1×~4× 缩放；放大后单指在空白处拖动可平移图片，靠近裁剪点则优先拖动裁剪四角；进入手写模式后保留当前缩放/平移，画笔坐标按缩放反算到原图，可在放大画面上直接书写 |
+| 合成 | 保存时 `StrokeStamper.stamp` 用裁剪四角 → 输出矩形的透视矩阵映射笔迹坐标，再压到最终位图上 |
+| 顺序 | 滤镜 → 水印 → 签名 → 手写，再写库 |
+
+- 代码：[StrokeStamper.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/core/annotation/StrokeStamper.kt)、[EditorScreen.kt](file:///d:/work/projects/CamScanner/scanner-app/app/src/main/java/com/example/pocketscan/feature/editor/EditorScreen.kt)；
+- 说明：原有"白板"是滤镜，已改名为"白板增强"；手写是独立工具，避免与滤镜混淆；
+- 真机验证：在实拍页手写 X 与横线，保存后笔迹位置、粗细与预览一致，透视裁剪后仍贴合页面；画笔、半透明荧光笔、矩形、箭头均可保存，撤销/重做正常；非手写模式下单指拖动裁剪四角正常，缩放后裁剪坐标按缩放比反算；2× 放大时单指拖动图片可平移且无黑边；2× 放大进入手写，画面保持放大，保存后笔迹落点与粗细正确；文字工具插入 `NOTEBOOK` 后保存，预览与最终页面位置、字号一致并被压平；再次点击已插入文字可进入"编辑文字"，原文本回填、修改后原位置替换不产生重复；文字可直接拖动到新位置后保存；马赛克笔刷涂抹与矩形选区分别保存验证，选区覆盖的文字区域被块状平均色覆盖；颗粒粗的块明显大于颗粒中；填充矩形保存后半透明覆盖且底图文字仍可见；虚线矩形保存后间距与预览一致；衬线字体文字保存后仍为衬线；涂白笔迹保存后白色区域覆盖底图（测试 X 的中段被白色断开）；选择工具点击可命中笔迹并显示选框，拖动后位置更新，删除后保存页面不再包含该笔迹；选择工具改为统一的手势变换后，单指拖动回归验证正常（双指缩放/旋转受 adb 无法模拟多点限制，未做真机自动化验证）；便签插入黄色圆角框并显示文字，拖动后位置更新，保存后圆角背景与文字均被压平；多行便签（Hello / World）预览与保存均按两行排版、框高自适应；调色板选择粉色后绘制并保存，页面笔迹颜色为粉色；画笔压感改动后回归绘制正常（adb 无法模拟压力变化，压感本身未做真机验证，无压感设备回退统一线宽）；选中直线后拖动端点，直线随端点拉长、选框与端点圆点跟随；有未保存笔迹时按返回弹出"放弃标注？"，选择继续编辑可留在编辑器，选择放弃后返回文档页且不落库；角度吸附验证：在页面内输入约 51° 的拖动，截图拟合实测 44.9°（吸附到 45°），输入约 61° 的拖动实测 61.2°（超出 ±8° 阈值不吸附）；序号工具连续点击插入 1/2/3，撤销删除 3、重做恢复；保存后重新打开页面，三个序号已压平进页面图；测试后已用备份原图覆盖恢复页面；自由笔迹平滑验证：注入 5 段折线采样点绘制，预览即呈圆滑波形，保存后重新打开页面仍为平滑曲线、无折角；自定义线宽验证：打开"线宽"弹窗拖动滑块到 24dp（范围 1~24），绘制并保存后页面笔迹明显加粗且与预览一致；线宽行改为横向滚动后"完成手写"按钮不再被挤压；
+- 局限：橡皮擦按整笔删除而不是像素级擦除；文字编辑不支持旋转与单独调字号，字体仅内置三种；马赛克仅支持笔刷与矩形选区，无逐块强度预览（保存后才可见最终效果），且保存后不可还原原图；涂白为白色不透明覆盖，不适合深色背景页；选择工具支持整笔平移、双指缩放与旋转（文字/便签不参与旋转），双指变换未做真机自动化验证；形状端点调整仅支持首尾两点（矩形/椭圆按对角调整）；压感依赖设备硬件，未真机验证；序号只能按递增顺序新增，不支持手动改数字或单独调大小；笔迹不单独存档，只作用于当前保存。
 
 ## 22. 发票 / 票据识别与报销导出
 
@@ -2069,7 +2100,1248 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 - 扫描计数：本地可做「手动点选计数」或简单轮廓/blob 计数（对规则目标），不做云端分类；UI 可用编号点叠加；
 - 转换工具：本地可实现 PDF↔图片、长图、压缩、加密、水印、签名（均已有基础能力）；Word/Excel/PPT 转档不做。
 
-## 34. 逆向覆盖范围小结
+## 34. 文档管理与搜索
+
+### 34.1 数据模型与目录
+
+- 文档主表通过 `Documents.Document` ContentProvider 暴露，核心字段：`_id`、`title`、`create_time`、`modified_time`、页数、大小、`sync_dir_id`、`func_tags`、文档/Office 类型；
+- 文件夹是树形结构（dir 表 + `sync_dir_id`），`DirDao` 负责递归取子目录 id（`m4133980808O`），搜索按目录过滤时把目录子树转成 `sync_dir_id in (...)`；
+- 场景目录 `scenariodir` 按证件/发票等场景聚合文档，`DocManualOperations` 提供删除等批量操作；
+- 离线/固定文件夹 `business/folders/OfflineFolder`：可设置密码（`SetOfflinePwdActivity`、`CheckLoginPwdActivity`），首次进入有引导 `FirstEnterOfflineDialog`，并监听离线状态变化。
+
+### 34.2 本地搜索
+
+- 链路：`SearchDocViewModel` → `DocSearchRepository` → `DocQueryDao`，直接对 documents 表做 SQL 查询；
+- 关键词：`SearchUtil` 生成 selection（标题 LIKE 多关键词），多关键词的组合方式由 SearchUtil 决定；
+- 过滤条件：
+  - 文档类型 `SelectType`：全部 / PDF / Word / Excel / PPT / 图片 / Office / 无 Office（`SearchDocTypeMapper` 映射到类型集合）；
+  - 标签集合、日期范围（`SearchNewFilterRangeAdapter.FilterRangeInfo`）、目录 `sync_dir_id`；
+- 标签过滤走 `mtags` 多对多表：选中多个标签时用
+  `group by document_id having count(distinct tag_id) = N`
+  取同时命中的文档，并在 ORDER BY 里把命中项排到最前；
+- 排序：`CONSTANT` 数组按模式（时间/名称/大小/页数）给出 `ORDER BY`；`func_tags NOT LIKE '11______'` 用来过滤特殊标记文档；
+- 结果 `SearchDocBean`：标题、页数、时间、缩略图、命中的标签等。
+
+### 34.3 AI 搜索
+
+- `SearchNewViewModel` + `AiSearchHelper`，依赖 `DocSearchRepository` / `FunctionSearchRepository`；
+- 云端语义检索，返回两类结果：文档命中（`docDeferred`）与功能/片段命中（`functionDeferred`），前者跳转文档，后者可直接执行对应功能；
+- 需要登录与网络；本地关键词检索保留作为兜底，AI 结果与本地结果在同一搜索页展示。
+
+### 34.4 标签
+
+- `TagSettingActivity`：标签增删改、颜色与排序；
+- `TagUtil` / `mtags` 维护文档-标签多对多关系；
+- `TagContainerController` 提供标签输入自动补全、筛选容器；主页左侧标签栏支持多选，数量来自 SQL 聚合（`updateDocTotalForTagFilter`）。
+
+### 34.5 删除
+
+- `DocManualOperations.deleteDoc`：确认弹窗 → 级联删除文档、页面、图片文件、OCR/标注/标签关系 → 同步标脏；
+- `deleteDocsSilently` 用于批量删除和内部清理，不弹确认；
+- 本版本未发现独立的“回收站”模块，删除即不可恢复（只能依赖云同步/备份找回）。
+
+### 34.6 对 PocketScan 的建议
+
+- Room 扩展：
+  - `documents` 增加 `folderId`、`deletedAt`、`sizeBytes`；
+  - 新增 `tags` 与 `doc_tags` 多对多表；
+  - OCR 全文可用 FTS4/FTS5 虚拟表（标题 + OCR 文本），数据量小时用 `LIKE` 也够；
+- 搜索 UI：关键词 + 类型/标签/时间筛选，结果高亮；排序支持修改时间/名称/大小；
+- 软删除：`deletedAt` 非空进回收站，30 天后清理，支持恢复；
+- 不做云端 AI 语义搜索（本地嵌入模型成本高，收益有限）。
+
+## 35. AI 解题 / 问答
+
+### 35.1 入口
+
+| 场景 | 类 | 说明 |
+|---|---|---|
+| 数学解题 | `capture/solver/SolverAIMathCaptureScene` | 拍数学题，单题求解 |
+| 全科解题 | `SolverAIAllSubjectsCaptureScene` | 语文/英语/物理等全科 |
+| 翻译题 | `SolverAITranslateCaptureScene` | 题目翻译后再解 |
+| AI 问答 | `capture/aiquestion/AIQuestionCaptureScene` | 拍照或相册导入（最多 10 张，`cs_660_formula_05` 提示），多图预览后提问 |
+| 智能切题 | `capture/aitopic/AITopicCaptureScene` | `AiTopicAnimClient` 做裁剪预览动画，自动框出题目 |
+
+- 公共基类 `BaseSubjectCaptureScene` / `BaseSolverAICaptureScene` 负责拍摄、语言选择与结果跳转。
+
+### 35.2 处理链路
+
+1. 拍照 → `BorderEnhanceActivity`（边框增强/自动裁边，入参 `BorderEnhanceInputExtra`）；
+2. 返回后组装 `SolverActivityResult(imagePath, CaptureMode, SolverLang)`，以 Intent extra `subject_data` 启动结果页；
+3. 语言由 `LanguageSelectHelper` / `SolverLang` 选择；
+4. 结果页本质是 H5/Flutter：`SolverAIClient` 打开 AI 辅导网页，标题 `cs_669_educhat_1`，参数：
+   - `default_pic`：题目图片；
+   - `parent_sync_id`：来源文档；
+   - `from=cs_list_bottom_bar`：入口来源；
+5. 能力开关：`AppConfigJsonUtils.ai_tutor == 1` 或应用为教育版；
+6. 拍摄前检查登录（`checkIsNeedLogin`），超出图片数量上限时提示。
+
+- 解题、问答、讲解全部在服务端/H5，客户端只负责拍摄、裁边、语言与路由。
+
+### 35.3 对 PocketScan 的建议
+
+- 自建解题模型不现实，可选：
+  1. OCR 题目 + 用户自填 API Key 的在线 LLM 问答；
+  2. 只做“题目裁剪 + 收藏 + 复制文本”，不自动求解；
+  3. 数学题先用公式识别（31 节）转 LaTeX，再交给 LLM；
+- 依赖联网与账号体系，个人项目不建议默认开启，可作为可选实验功能。
+
+## 36. 相机拍摄引擎（模式分发 / 相机参数 / 设置）
+
+### 36.1 入口与场景分发
+
+- 入口 Activity 是 `CaptureActivity`，相机与 UI 状态收敛到 `CaptureRefactorViewModel`，场景由 `CaptureSceneFactory` 创建；
+- `CaptureMode` 枚举共 46 项（含 deprecated 的 `NORMAL` / `NORMAL_CAPTURE` / `NAMECARD`），`getTypeValue()` 返回小写名称，`SMART_ERASE → smart_remove`、`COUNT_NUMBER → count_mode`；
+- `CaptureSceneFactory` 只在 `EnumMap` 中缓存已创建的 scene，切换模式时复用同一个实例；未覆盖的模式返回 `null`；
+- 主要分发：
+
+| 模式组 | 模式 | Scene |
+|---|---|---|
+| 普通 | `NORMAL_SINGLE` / `NORMAL` | `NormalSingleCaptureRefactorScene` |
+| 普通 | `NORMAL_MULTI` | `NormalMultiCaptureRefactorScene` |
+| 普通 | `NORMAL_WORKBENCH` | `NormalWorkbenchCaptureRefactorScene` |
+| 屏幕 | `PPT` / `WRITING_PAD` / `WHITE_PAD` | `PPTCaptureScene(V2)` / `WritingPadScene` / `WhitePadScene` |
+| 转档 | `DOC_TO_WORD` / `DOC_TO_EXCEL` / `DOC_TO_PPT` | 对应 `DocTo*CaptureScene` |
+| 识别 | `OCR` / `FORMULA` / `TRANSLATE` / `BARCODE` / `RECEIPT` / `INVOICE` / `BANK_CARD_JOURNAL` / `COUNT_NUMBER` | 对应场景类 |
+| 证件 | `CERTIFICATE` / `CERTIFICATE_PHOTO` | `CertificateCaptureScene` / `CertificatePhotoRefactorCaptureScene` |
+| 特殊 | `BOOK_SPLITTER` / `LARGE_SCAN` / `IMAGE_RESTORE` / `SMART_ERASE` / `MARK_CAM` / `LEGAL_FACT_SORT` | 对应场景类 |
+| AI | `CS_AI_SCAN` / `CS_AI_CHAT_SCAN` / `CS_AI_TOPIC` / `HD_IMAGE` / `AI_SOLVER_*` | 对应场景类 |
+
+- 部分模式有额外开关：`PPT` 按 AB 选择 V2；`TOPIC_PAPER` 需 `PaperUtil` 开启；`BOOK_SPLITTER` 在某个 AB 下直接返回 `null`；`TOPIC_LEGACY` 实际走 `WrongScanCaptureScene`；
+- 每个 Scene 可提供自己的预览比例：`BaseCaptureScene.o8O0()` 返回 `PreviewAspectRatioConfig`，默认 `"16:9"`（`PreviewAspectRatioConfig.Companion`），另有 `"panorama"`；`CapturePreviewRatioController` 负责在比例切换时做高度动画。
+
+### 36.2 CameraView 封装
+
+- `com.intsig.camera.CameraView` 是 `ConstraintLayout` + `ICamera`，内部按 `CameraApi` 创建 `CameraViewImpl`：
+  - `CameraX` / `Camera2` / `Camera1`；
+  - 其他值走 `CameraConfig` 扩展（如厂商 CameraH），失败回退 `Camera1`；
+  - 预览实现同样分叉：CameraX 用 `CameraXPreview`，其余用 `CameraCompatPreview`；
+- 后端选择在 `CameraXUtilKt.m32775Oooo8o0()`：
+  1. 用户偏好 `PreferenceHelper.m92981OO8oO0o()` 优先；
+  2. 否则读服务端 `AppConfigJsonUtils.new_camera`：`0` 旧 Camera1、`1` 新 Camera1、`2` CameraX；
+  3. CameraX 在 `SDK < 26`、vivo 机型、平板上下调；小米 Android 11+ 在特定 AB 下可强制 CameraX；
+- `CameraAdapterClient` 是 CameraView 的业务适配层，负责闪光、像素、变焦、快门音、前后摄切换：
+  - 闪光用字符串 `"on" / "off" / "auto" / "torch"`，映射 `Flash` 枚举；持久化键 `pref_camera_flashmode_key`，默认 `off`；前摄强制关闭闪光；埋点把 `torch` 记成 `light`；
+  - 拍照参数统一塞进 `CameraModel(cameraId=0, flash, zoom, previewSize=null, pictureSize)` 后交给 `CameraView.setCameraModel`；
+  - 相机 API 名称用于埋点：`adapter_camera1` / `adapter_camera2` / `adapter_camerax` / `adapter_camerah`；
+  - 快门音用 `MediaActionSound` 异步加载；只在开启声音且不是 CameraX 时由 App 播放，CameraX 自己处理；日语环境强制开启（`m32781O00`）；
+  - 对焦：`setAutoFocus(true)`，连续对焦模式字符串 `continuous-picture`；点击对焦由 CameraView 内置的 `FocusMarkerView` 处理。
+
+### 36.3 分辨率 / 像素档位
+
+- 候选尺寸过滤 `CameraXUtilKt.m327808o8o()`：
+  - 只保留宽高比 `< 1.78`（约 16:9）且 `> 1.0` 的尺寸；
+  - 宽度至少 1024，总像素小于 `CsImageUtils.oO80()`（`ImageUtil.f68118o00Oo = 12,000,000`）；
+  - 按 `"WxH"` 去重；
+  - 如果过滤后为空或仍含非目标比例，把上限从 1.78 每轮 `+0.2`，最多 5 轮（到约 2.78）；
+  - 最后按总像素降序、宽度降序排序。
+- 免费/会员阈值：`PremiumParcelSize` 的构造里用“四舍五入到百万像素 > 8MP”判定 premium（`ImageUtil.f129778O8 = 8000000`）；`m93600888()` 即该标记，UI 用它显示 VIP 角标；
+- 非会员在 `CameraXUtilKt.m32787888()` 中被钳制到第一个非 premium 档位；
+- 默认档位 `CameraXUtilKt.oO80()`：
+  - 用户手动选过 `keysetcapturesize` 就直接沿用；
+  - 否则按屏幕比例选：`屏幕宽 / (屏幕高 × 15/16)`；
+  - 目标像素会员 8MP、非会员 5MP；从大到小找第一个“像素不低于目标且宽高比不大于屏幕比例”的档位，找不到则取最接近的；
+- `NormalPixelStrategy`：
+  - 后摄选择结果写入 `keysetcapturesize`（格式 `WxH`），前摄只放内存；
+  - 保存的尺寸在新机型上不存在时，迁移到“像素最接近且不小于目标”的档位，再不行取更小档位；
+  - 所有尺寸来自 `CameraView.getSupportedAllPictureSize()`，再经 `CameraXUtilKt.m327808o8o()` 过滤；
+  - 额外对华为 `BAL-AL60` 剔除 `2160x3840` / `2160x4096`；
+- UI 只展示 4 个常用档位，缓存键 `last_picture_size_list`；证件照模式在“更多”面板额外显示当前像素。
+
+### 36.4 设置面板
+
+顶部设置条（`capture_setting_refactor`）从左到右：
+
+| 控件 | 行为 |
+|---|---|
+| 关闭 | 先给 Scene 一次拦截机会（`Oo08OO8oO(true)`），否则 `CaptureRefactorViewModel.Oo8Oo00oo()` 退出拍摄 |
+| 说明 | Scene 说明入口；仅电子证据（`UrlUtil.m951778o8o`）和贺卡（`UrlUtil.m95147O8ooOoo`）有内容，其余模式隐藏 |
+| 闪光 | 打开闪光下拉（on/off/auto/torch） |
+| 滤镜 | 打开滤镜面板；索引 7 是需联网的“超清滤镜”，离线时 Toast 拒绝 |
+| 像素 | 打开 4 档像素面板 / “全部像素”页 |
+| 更多 | 展开更多设置 |
+
+“更多”面板（`CaptureSettingsDropController`）：
+
+- 自动拍摄：仅 `NORMAL_SINGLE` / `NORMAL_MULTI` / `NORMAL_WORKBENCH` 显示；
+- 拍摄方向：自动 / 横屏 / 竖屏，`MARK_CAM` 隐藏；
+- 文字方向自动旋转：仅 `NORMAL_WORKBENCH` 且 `DirectionDetectUtils` 可用时显示；
+- 网格线：持久化 `pref_camera_grid_key`；
+- 快门声开关；
+- 水平仪（spirit level）：持久化 `KEY_USE_GRADIENTER`，埋点 `spirit_level`；
+- 自动裁剪：由 Scene 的 `m33532OO8Oo0()` 决定是否显示；
+- 像素：证件照模式专用；
+- 底部“更多设置”跳 `/me/scansetting`。
+
+### 36.5 拍摄与入库流程
+
+```
+快门 / 自动拍摄
+   ↓ CameraView 回调 (byte[] jpeg, w, h)
+BaseCaptureScene.o08O()
+   ↓ 后台线程写临时 jpg（SDStorageManager 目录）
+SaveCaptureImageCallback(path)
+   ↓ 各 Scene 组装 MultiImageEditModel
+MultiImageEditPageManagerUtil.create(...)
+   ↓ 自动边框（可用时取 AutoCaptureHandle 的实时边框）
+ImageEditConfigBuilder / FilterModeManager
+   ↓ 页面场景分类（PageSceneUtil → ClassifyHelper → SilentLocalOcrClient）
+MultiImageEditViewModel
+   ↓
+单张预览 / 多图列表 / 工作台直接插入当前文档
+```
+
+- `BaseCaptureScene.o08O()` 先在 `ThreadPoolSingleton` 上把原始 JPEG 落盘，再通过回调把路径抛给 Scene；落盘期间 `f22946ooO80 = true`，同一时刻只处理一张；
+- 单张模式（`NormalSingle`）：拍照 → 页面预览（可重拍/裁剪/增强）→ 确认后写入文档；
+- 多图模式（`NormalMulti`）：每次拍照生成一个 `MultiImageEditPage` 追加到 `MultiImageEditViewModel`，缩略图数量实时更新；退出时若有未保存页面会弹“丢弃/保存”确认；每个页面可单独重拍；
+- 工作台模式（`NormalWorkbench`）：拍照直接进入当前文档的页面队列，支持“最小扫描批量模式”，页面在后台保存时新的自动拍摄会被跳过；同时有 `launchNextPage` 队列控制并发；
+- 自动拍摄只在普通模式且引导未激活、偏好开启时生效；手动快门始终可用；
+- 性能埋点 `CaptureTimeCount`：首帧预览耗时、`takePicture` 耗时、首张页面完成耗时，均上报 `CSScan`。
+
+### 36.6 PocketScan 的相机手势
+
+- 双击预览：`detectTapGestures(onDoubleTap)` + `PreviewView.meteringPointFactory` 创建测光点，调用 `CameraControl.startFocusAndMetering`（AF + AE），并显示 700ms 黄色对焦圈；
+- 双指缩放：`detectTransformGestures` 维护 1×~5× 的数字缩放，`PreviewView` 使用 `COMPATIBLE`（TextureView）模式以支持 `graphicsLayer` 变换；
+- 八方向拖拽：缩放后单指拖动，偏移限制在 `viewSize * (scale - 1) / 2` 内，避免预览出现黑边；
+- 拍摄裁切：按当前缩放/偏移裁切拍摄结果（保持原图长宽比），保证保存内容与取景一致；
+- 底部滑杆与手势共用同一缩放状态，显示 `×N.N`。
+
+### 36.7 对 PocketScan 的建议
+
+1. PocketScan 已经用 CameraX，不需要 `CameraView` 这层封装；直接复用它的**参数策略**即可。
+2. 优先补三个用户可感知的设置：闪光（off/on/auto/torch）、变焦滑杆（0~99 对数映射）、像素档位（4 档 + 全部）。
+3. 像素选择直接照搬“比例过滤 + 屏幕比例匹配 + 5MP/8MP 目标”的算法，代码量很小，效果比“取最大分辨率”更稳。
+4. 免费/会员不必做，但可以保留 8MP 上限，避免超大图导致内存问题。
+5. 拍摄模式只保留单张、多张、连续文档三种；46 种模式对个人项目没有意义。
+6. 自动拍摄的 5 帧稳定性状态机已在第 5.4 节，直接复用；不要再为每帧跑重检测。
+7. “拍照即入库 + 后台分类”的异步队列值得借鉴：先落盘保证不丢图，再慢慢做边框/增强/分类。
+
+## 37. 多图编辑与页面管理
+
+### 37.1 数据结构
+
+- `MultiImageEditModel` 是单页的编辑模型，字段很多，核心分四组：
+  1. 图片路径：`bigRawImagePath`（原始大图）、`tempSmallImagePath`（预览/处理用小图）、`tempSmallOnlyTrimImagePath`（`_trim.jpg`，只裁剪）、`trimmedPaperPath`（纸张模式结果）、`doodleJpgPath` 等；
+  2. 几何：`rotation`、`rawImageExifRotation`、`captureSettingRotation`、`borders[8]`、`curveBorder[]`、`defaultEngineBorder[8]`（重置裁剪用）；
+  3. 图像参数：`engineEnhanceModel`（默认 `-11`）、`contrast=0`、`brightness=0`、`detail=100`；
+  4. 状态：`imageId`、`imageUUID`、`docId`、`imageStatus`（0~7）、`pageSceneResult`、`needTrim`、`needDeblur`、`needCropDewarp`、`isDemoData`、`isDoublePageData`；
+- `MultiImageEditPage` 持有“当前模型 + 克隆模型”：
+  - `f41983080`：原始/基准模型；
+  - `f41984o00Oo`：当前编辑模型（`clone()` 得到）；
+  - 页面相等性按模型判断，用于撤销/比较是否修改；
+- 页面列表由单例 `MultiImageEditPageManager` 持有（`Singleton.getInstance(...)`），ViewModel 只是门面；
+- 数据库页面表（`Documents.Image`）查询字段：
+  `_id, _data, thumb_data, page_num, status, raw_data, note, image_titile, created_time, sync_ui_state, ocr_result, sync_image_id, ocr_result_user, sync_state, folder_type, document_id, ocr_string, last_modified, image_backup, sync_timestamp, enhance_mode`；
+- 页面顺序由 `page_num` 决定，`PageListRepository` 默认 `page_num ASC`，特定语言/偏好下改为 `DESC`。
+
+### 37.2 页面列表与排序
+
+- 页面列表查询：`PageListRepository` 按 `docId` 查 `Documents.Image`，支持全文过滤：
+  `note`、`image_titile`、`ocr_result`、`ocr_result_user`、`ocr_string` 五个字段的 `LIKE` 组合；
+- 页面管理 UI：`PreviewPageManageFragment`
+  - 参数：当前页索引、是否工作台多图加载 AB、sessionId；
+  - 列表项 `PreviewPageManageItem` 包含 pageSyncId、缩略图路径、旋转角、状态、是否可旋转；
+  - 长按拖动：`PreviewPageManageItemTouchHelper`，`getMovementFlags` 只允许上下拖动，`onMove` 由 Adapter 决定是否接受；
+  - 多选：点击进入选择态，支持全选、批量旋转（左/右 90°）、批量删除；
+  - 确认返回 `PreviewPageManageResult(orderedPageSyncIds, rotationDeltaMap, targetIndex)`；
+- 结果应用：`PreviewPageManageHandler`
+  1. `ViewModel.m66981Ooo(orderedPageSyncIds)` → `MultiImageEditPageManager.reSortMultiImageEditPageList`；
+  2. 该方法要求新旧列表长度一致，按 `pageSyncId` 求新索引，逐页更新数据库 `page_num` 并标脏同步，再重建内存列表；
+  3. 旋转通过 `rotationDeltaMap` 异步应用，不在拖动结果里直接改图；
+  4. `targetIndex` 用于刷新后恢复到用户当前页。
+
+### 37.3 单页操作
+
+- 旋转：`requestTurnLeft` / `requestTurnRight` / `requestTurnAround` 分别投递 102 / 104 / 106 任务；
+  - 若页面仍在处理，先记录 `PendingRotation`，等 `imageStatus` 变化后再继续；
+  - 超时由 `pageManageLoadingTimeout` 兜底，强制结束等待并刷新；
+- 删除：确认弹窗 → `requestDeletePreviewPages(pageSyncIds)` 回调宿主；
+  - 宿主删除对应页面（DB/文件）并从列表移除；
+  - 同时清理 `pendingRotation`、`pendingForceReload` 集合，重建列表；
+- 重拍：相机返回新图片路径、边框和旋转角：
+  - 普通模式直接替换当前页的 `bigRawImagePath`，重置 `curveBorder`、增强参数、旋转和边框，再重新入队处理；
+  - 纸张模式会新建一个 `MultiImageEditModel`（沿用 imageId/docId），复制新原图后替换页面模型；
+- 单页还可在预览页直接左/右旋转、进入裁剪、切换滤镜、删除当前页。
+
+### 37.4 异步处理队列
+
+`MultiImageEditPageManager` 是一个带优先级的单线程任务队列：
+
+```
+pushImage(model, delay, msgType)
+   ↓ workHandler（"MultiImageEdit Thread"）
+priorityQueue（按 model.priority 时间戳排序）
+   ↓ handleImageThread 顺序消费
+图像处理（裁剪/增强/旋转/分类）
+   ↓
+回调页面状态 + 缩略图刷新
+```
+
+- 任务类型：
+
+| msgType | 动作 |
+|---:|---|
+| 101 | HandleAll：完整裁剪 + 增强 + 分类 |
+| 102 | 左旋 90° |
+| 103 | Enhance：只做增强 |
+| 104 | 右旋 90° |
+| 105 | HandleAll 的轻量分支 |
+| 106 | 旋转 180° |
+
+- 同一页面重复投递会先 `priorityQueue.remove(createImageTask)` 去重，再插入新任务；
+- `model.priority` 是时间戳，最近操作的页面优先处理；
+- `imageIdSet` 记录正在处理的 pageSyncId，`isImageHandling` 用于判断某页是否仍在处理；
+- 队列空且无处理中任务时，`finishHandleQueue` 触发“文档处理完成”回调；
+- 工作台的“最小扫描”模式只展示最后一页（`ViewModel.oO()` 在特定开关下返回 `subList(size-1, size)`），但队列仍保留全部页面。
+
+### 37.5 保存语义
+
+- `MultiImageEditViewModel.saveResult` 逐页比较“原始模型”和“当前模型”：
+  - 未修改的页面直接跳过；
+  - 修改过的页面更新 DB：`raw_data`、`image_border`、`image_rotation`、`contrast_index`、`bright_index`、`detail_index`、`enhance_mode`、`image_quality_status`、`status`；
+  - 同步更新 `page_num`、文档时间和同步状态，触发自动上传与 OCR；
+- 图片文件会从临时路径移动到正式页面路径，旧临时文件清理；
+- 页面状态机 `ImageEditStatus`（0~7）驱动“处理中/可编辑/已完成”等 UI 状态；
+- 保存时若还有页面在队列中，会先等待或提示，避免保存半成品。
+
+### 37.6 对 PocketScan 的建议
+
+1. PocketScan 已有 `pages.orderIndex`，补一个事务化的 `reorderPages(documentId, orderedPageIds)`：先校验 id 集合一致，再逐页更新 `orderIndex`，最后统一通知 UI。
+2. 页面管理页直接做“长按拖动 + 多选 + 批量旋转 + 删除”，不需要云同步和 46 种模式。
+3. 单页编辑状态建议显式存 DB：`borders`、`rotation`、`filter`、`ocrText`、`status`，避免只存在内存里。
+4. 图片处理用单线程队列 + 时间戳优先级即可；同一页重复操作时先取消旧任务，避免缩略图抖动。
+5. 重拍应“原位替换页面图片并重置裁剪/滤镜”，不要新建页面再删旧页。
+6. 删除可加软删除（`deletedAt`），比扫描全能王的直接删除更安全。
+
+### 37.7 PocketScan 落地：页面管理
+
+上述建议 1、2 已在 PocketScan 实现，入口为文档页右上角“更多 → 管理页面”：
+
+| 能力 | 实现 |
+|---|---|
+| 进入/退出 | 管理页顶部标题显示“页面管理”或“已选 N 页”，左上角关闭、右上角“完成”均退出选择态 |
+| 选择 | 点击卡片或右侧复选框切换选中，支持全选/取消全选；选中卡片高亮为主色容器 |
+| 拖动排序 | `detectDragGesturesAfterLongPress` 长按卡片后拖动，拖动位移按 116dp 行高换算目标索引，卡片以 `graphicsLayer.translationY` 跟随、`zIndex` 提升；松手后用 `reorderPages` 校验 id 集合并逐页写回 `orderIndex` |
+| 批量旋转 | 底部左转/右转（±90°）调用 `rotatePages`，逐页旋转后经 `updatePageBitmap` 生成新页面文件并删除旧文件；旋转期间禁用其他批量操作 |
+| 批量删除 | 删除前 `AlertDialog` 二次确认；`deletePages` 删除数据库行与页面文件，并把剩余页面 `orderIndex` 压紧重排，避免空洞 |
+| 落库 | 排序、旋转、删除均调用 `touchDocument` 更新文档时间；页面列表以 `orderIndex` 升序渲染 |
+
+- 真机验证（临时导入 3 页 PDF 作为测试文档）：管理页全选后左转，三张缩略图均旋转 90° 并提示“已旋转 3 页”；长按拖动第 1 页到末尾，顺序变为 2/3/1 且重新打开仍保持；选中 1 页删除并确认，剩余 2 页且页码重排；测试后已恢复数据库与页面文件并删除测试文档；
+- 未落地：重拍（需相机回传原位替换）、软删除、单页处理队列与状态机；页面管理当前直接操作文件，无处理中状态。
+
+## 38. 主界面与模板
+
+### 38.1 入口与路由
+
+- 主界面入口统一走 `MainPageRoute`：
+  - `getMainIntent()` 在 `MainActivity` / `PremiumMainActivity` / `PrestigeMainActivity` / `EnterpriseMainActivity` 中选当前启用的组件；
+  - 常用 Intent action：打开文档、打开文件夹、导入图片/PDF、微信导入、小程序导入、分享提示、批注登录；
+  - 路由常量：`/main/main_menu`（旧）和 `/main/main_menu_new`（新），跳转统一加 `FLAG_ACTIVITY_CLEAR_TOP` + `FLAG_ACTIVITY_NEW_TASK`；
+- `MainMenuInterceptor`：
+  - 旧路径 `/main/main_menu` 在 `ToolbarThemeGet.Oo08()` 为真时重定向到 `/main/main_menu_new`；
+  - 若目标主 Activity 被禁用，则直接 `startActivity`，不再走 ARouter；
+- 打开文档/文件夹时使用 `MainMenuActivity.intent.open.doc`、`MainMenuActivity.intent.open.folder.sync` 等 action，并携带 `doc_id`、目录 `syncId`、`backUrl`、`hideAddButton` 等参数。
+
+### 38.2 首页模块
+
+- 首页由 `MainHomeFragment` + `MainHomeViewModel` + `MainHomeRepository` 组成，RecyclerView 多类型 item：
+  - 顶部 AppBar / 搜索 / VIP / 扫码入口；
+  - 运营位与广告（焦点图、Operation 图标、Banner）；
+  - “金刚区”功能宫格；
+  - 最近文档 / 文件夹 / 场景目录；
+  - 空态引导与新手引导；
+- 金刚区由 `MainPageKingKongManager` 管理：
+  - 服务端下发功能配置时用 `MainPageFuncDistributeKingKongAdapter`；
+  - 本地工具列表时按 `MainUiOptHelper.oO80()` 选择 `KingKongAdapterV2`（新图标）或 `KingKongAdapter`；
+  - `PreLoadDocsManager` 预加载最近文档，减少首屏等待；
+  - 首次展示上报 `CSHome / tab_area_show`，携带最终配置和 tab 列表；
+- 首页状态分散在 `MainHomeViewModel` 的多个 `MutableLiveData`：最近文档、广告、金刚区、扫描功能分发配置等。
+
+### 38.3 文档页
+
+- 文档页 `MainDocFragment` 是首页的“文档”主视图：
+  - 布局 `fragment_main_doc_page`，头部菜单有 V1/V2 两套（`include_main_doc_root_header_menu_v1/v2_part1/2`）；
+  - 文件夹导航由 `FolderStackManager` 的 `Stack<FolderItem>` 维护：进入文件夹 push，返回 pop；根目录埋点 `CSMain`，子目录埋点 `CSDirectory`；
+  - 支持顶部/左侧标签栏（`layout_main_doc_stay_top_tag_list`、`layout_main_doc_stay_left_tag_list`）；
+  - 列表支持网格/列表、排序（`DocSortDialog`）、类型筛选（`SelectType`）、多选编辑；
+  - 多选态由 `MainBtmBarController` + `BtmEditTabItem` 驱动底部操作栏；
+  - 空态使用 `MainEmptyAdapter` 与多种 `EmptyDocListItem` / `EmptyCardItem`；
+  - 文件夹操作受企业权限 `FolderActionPermissionHelper`（`FolderActionCeil.FolderAdd`、`FolderDocAddCeil.DocAdd`）约束；离线文件夹在进入前校验密码。
+
+### 38.4 新建 / 导入菜单
+
+`MainDocAddMenuHelper` 生成两组 `AddDocTabItem`：
+
+| itemType | 含义 | 具体项（id） |
+|---:|---|---|
+| 1 | 新建/主操作 | 扫描文档(1)、新建文件夹(2，受权限控制)、身份证(8)、证件照(9) |
+| 2 | 导入/移动 | 导入图片(3)、系统文档(5)、微信图片(4，AB)、微信文档(6，AB)、从扫描全能王表格移动(7) |
+
+- 根目录和文件夹内使用的菜单不同：
+  - 根目录：扫描、新建文件夹、导入图片、系统文档、微信、移动；
+  - 文件夹内：身份证、证件照、导入图片、系统文档、微信、移动；
+- `MainDocAddBottomDialog` 是底部弹窗：
+  - 两块 2 列网格，分别展示 `itemType=1` 与 `itemType=2`；
+  - 点击后回传 `AddDocTabItem` 并 dismiss；
+  - 新建文件夹受目录数量上限和权限限制。
+
+### 38.5 模板文件夹
+
+- 模板配置来自服务端 `AppConfigJsonUtils.create_dir_cate`，分四类：
+  `recommend`（推荐）、`learn`（学习）、`work`（工作）、`life`（生活）；
+- 每类是一段 JSON，核心字段 `dir_list`，解析为 `List<TemplateFolderData>`：
+  - `TemplateFolderData`：`tpl_id`、`dir_type`、`title`、`desc`、`style`、`icon_url`、`preset_plcmts`、`preset_dirs`；
+  - `PresetDir`：`title` + `docs`；
+  - `PresetDoc`：`title` + `pages`；
+  - `Page`：`url` + `localPath`（模板页面图片，首次使用时下载/落盘）；
+  - `PresetPlace`：`title` + `dplink`（模板关联的推荐位/广告位）；
+- `TemplateFolderUtil` 负责解析和缓存：
+  - `m84835o00Oo()` 取全部模板（懒加载，四类合并）；
+  - `m84837o0(tplId)` 按模板 id 查找；
+  - `m84838o(tplId)` 取模板的推荐位（title + dplink 都非空）；
+  - `O8(template)` 判断模板是否带预设文档；
+- 创建入口 `FolderScenarioCreateDialog` + `FolderCreateViewModel`：
+  - 顶部固定 section：新建文件夹、身份证文件夹；
+  - 下面按服务端四类生成 section，空分类不展示；
+  - `dir_type` 101~106 是保留类型，映射到具体场景入口：
+    101 成长记录、102 公文包、103 灵感库、104 家庭存储、106 工作文件，105 为通用；
+  - 其他 `dir_type` 直接作为模板项，点击回传 `(sectionType, TemplateFolderData)`；
+- 选中模板后：
+  - 设置 `checkDuplication` 与 `from`，调用 `createTemplateFolderMain` 创建文件夹；
+  - 按 `preset_dirs / docs / pages` 预建子目录和文档，页面图片从 `Page.url` 下载或使用 `localPath`；
+  - 模板空卡片可跳转拍摄，携带 `capture_function_entrance=FROM_TEMPLATE_DIR_PRESET` 和 `capture_dir_sync_id`，拍完直接入模板目录。
+
+### 38.6 对 PocketScan 的建议
+
+1. 首页保持简单：最近文档 + 扫描/导入按钮 + 文件夹入口即可，不做服务端宫格和广告位。
+2. 增加 `folders` 表（`id/parentId/title/icon/createdAt`），文档增加 `folderId`；`FolderStackManager` 的栈式导航可直接用 Compose 的 `BackStack` 复刻。
+3. 新建菜单做成底部弹窗：扫描、导入图片、导入 PDF、新建文件夹四类就够。
+4. 模板做本地内置版：每个模板包含标题、图标、若干预设子目录；不做云端模板下载和广告位。
+5. 模板创建时一次性建好目录结构，空模板可引导进入拍摄并绑定目标目录。
+6. 排序、筛选、搜索复用第 34 节的本地搜索与标签模型，不必引入服务端配置。
+
+## 39. 设置中心与偏好体系
+
+### 39.1 设置入口
+
+- 设置页 `SettingsActivity`（路由 `/me/setting_main`），用 `pageIndex` 切换 Fragment：
+  0 更多设置、1/2 我的账号、3 云服务、5 登录设备、6 账号管理；
+- 扫描设置 `ImageScanSettingActivity`（路由 `/me/scansetting`），XML 为 `settings_image_scan`；
+- 文档导出 `ExportDocumentSettingActivity`（路由 `/me/doc_export`），XML 为 `settings_export_document`；
+- OCR `OcrSettingActivity`（路由 `/me/ocr`），XML 为 `settings_ocr_new` / `settings_ocr_full_new`；
+- 安全 `SecuritySettingActivity`（路由 `/me/security_setting`），XML 为 `settings_security`；
+- 其他：`CacheSettingActivity`（清理空间）、`AutoUploadSettingActivity`（自动上传）、`BackUpSettingFragment`（备份）、`PdfSettingActivity`（PDF 参数）。
+
+### 39.2 更多设置
+
+`MoreSettingFragment` 的入口列表（顺序即展示顺序）：
+
+| itemType | 文案 | 行为 |
+|---:|---|---|
+| 0 | Share & Export | 打开文档导出设置 |
+| 1 | Security | 打开安全设置 |
+| 2 | Free Up Space | 清理缓存 |
+| 3 | Extract Text | OCR 设置 |
+| 4 | Third-party Service | 第三方服务授权管理 |
+| 6 | Notification Settings | 推送设置 |
+| 7 | Permission Manager | 权限管理 |
+| 8 | Personalization Management | 个性化管理 |
+
+- 部分入口按账号/版本/AB 动态添加。
+
+### 39.3 扫描设置
+
+`settings_image_scan` 的主要项与键：
+
+| 设置 | key | 说明 |
+|---|---|---|
+| 高清扫描（10MP） | `KEY_ENABLE_TEN_MILLION` | VIP；服务端 `free_high_definition=1` 时整项移除 |
+| 自动裁剪 | `setting_auto_trim` | 默认 true |
+| 批量扫描时调整边框 | `cs_527_settings_title_crop` | 对应多图拍摄的裁剪策略 |
+| 每次扫描后调整 | `key_multi_capture_adjust_trim` | 多图逐页确认裁剪 |
+| 增强模式 | `key_enhance_mode_index` | 可选滤镜/增强档位，默认项由 `ScannerPreferenceHelper` 决定 |
+| 启动即相机 | `KEY_START_DO_CAMERA` | 冷启动直接进拍摄 |
+| 使用系统相机 | `KEY_USE_SYS_CAMERA` | 调用系统相机而非内置 CameraView |
+| 使用系统相册 | `KEY_USE_SYS_GALLERY` | 选择图片时调用系统相册 |
+| 保存到相册 | `KEY_SAVE_TO_GALLERY` | 扫描完成自动写相册；企业版隐藏 |
+| 双击对焦 | `KEY_DOUBLE_FOCUS` | 双击屏幕重新对焦 |
+
+- 单张/多张/工作台的默认滤镜分别有独立键：
+  `key_6_28_0_singlemode_filter`、`key_6_28_0_multimode_filter`、`key_6_52_0_workbench_filter`；
+- 开启超清滤镜默认时，单张/多张项会被替换为工作台滤镜项；
+- 设置页会根据 `SuperFilterGlobal`、`CaptureModePreferenceHelper`、企业版状态动态移除不适用项。
+
+### 39.4 导出与 PDF
+
+`settings_export_document`：
+
+- 自动上传（VIP）：`a_title_auto_upload`，包含账号选择、管理账号、上传记录；
+- PDF 导出：`a_setting_title_export_pdf`，可进入 `PdfSettingActivity`；
+- 邮件发给我：`key_setting_mail_to_me`；
+- 更新已有 PDF：`key_setting_update_pdf`；
+- 邮件签名：`key_email_signature_switch`。
+
+`settings_pdf`（PDF 参数）：
+
+| 设置 | key | 说明 |
+|---|---|---|
+| 保护 PDF | `a_key_pdf_password` | 设置打开密码；部分版本/场景隐藏 |
+| 页码位置 | `key_pdf_page_num_location` | 不显示/底部/顶部等 |
+| PDF 方向 | `a_key_pdf_page_orientation` | 自动/竖屏/横屏 |
+| PDF 页面尺寸 | `a_key_pdf_page_size` | A4/Letter/原图等 |
+| 页边距 | `a_key_pdf_page_margin` | 开关 + 边距大小 |
+| PDF 页边距 | `a_set_title_pdf_padding` | 额外 padding，文案为 “PDF Page Margin” |
+
+### 39.5 OCR 设置
+
+`settings_ocr_new` 是语言多选列表：
+
+- 自动：`KEY_OCR_LANG_AUTO`，默认 true；
+- 固定语言：`KEY_OCR_LANG_ENG`、`KEY_OCR_LANG_CHS`、`KEY_OCR_LANG_CHT`、`KEY_OCR_LANG_JP`、`KEY_OCR_LANG_KO`、`KEY_OCR_LANG_FR`、`KEY_OCR_LANG_ES`、`KEY_OCR_LANG_PO`、`KEY_OCR_LANG_DE`、`KEY_OCR_LANG_IT`、`KEY_OCR_LANG_DU`、`KEY_OCR_LANG_RUS`、`KEY_OCR_LANG_EL`、`KEY_OCR_LANG_TR`、`KEY_OCR_LANG_SW`、`KEY_OCR_LANG_FIN`、`KEY_OCR_LANG_DAN`、`KEY_OCR_LANG_NO`、`KEY_OCR_LANG_HUN` 等；
+- 自动模式下由引擎检测语种；关闭自动后按勾选语言识别；
+- 设置只影响 OCR 请求参数，不改变模型文件。
+
+### 39.6 安全设置
+
+`settings_security`：
+
+- 文档加密（`key_setting_encrypt`）：为单个文档设置打开密码，摘要提示“文档密码”；
+- 文件夹锁（`key_setting_dir_encrypt`）：开关 + 修改密码（`key_title_dir_modify_pwd`）+ 生物识别（`key_title_dir_bio_encrypt`）；
+- 二次验证（`key_setting_twice_verify`）：账号 2FA 开关，带说明文案；
+- 分享相关入口复用 `menu_title_share`。
+
+### 39.7 对 PocketScan 的建议
+
+1. 设置页按五组实现即可：扫描、导出/PDF、OCR、安全、存储；不需要云服务、自动上传、第三方授权、推送。
+2. 扫描设置保留：自动裁剪、每次扫描后调整、默认滤镜、启动即相机、双击对焦、保存到相册。
+3. PDF 设置直接映射到现有导出器：页面尺寸、方向、页码位置、密码、页边距。
+4. OCR 设置只保留“自动 / 中英日韩”常用语言，避免几十项列表。
+5. 安全设置做文件夹锁 + 生物识别即可；文档密码可选。
+6. 全部用 `SharedPreferences`/DataStore 持久化，键名可沿用扫描全能王的语义，便于对照。
+
+## 40. 文档导入链路
+
+### 40.1 入口总览
+
+| 入口 | 类 / 路由 | 说明 |
+|---|---|---|
+| 工具页/首页导入 | `ImportIntentActivity`，`/camera/import` | 申请相册权限后走 `ToolFunctionControl` 的相册导入 |
+| 新建菜单“系统文档” | `DocImportActivity` / `DocImportFragment` | 浏览本机 PDF/Office/Markdown |
+| 分享进入 | `ExternalOpenActivity` / `ExternalOpenReceiverActivity` | 接收 `ACTION_SEND`、`SEND_MULTIPLE`、`VIEW` |
+| 小程序/其他 App 分享 | `OtherShareInImgActivity` / `OtherShareInDocActivity` | 图片列表或文档 URI |
+| 主界面 Intent | `MainPageRoute` | 图片列表、PDF 批量、文件夹、小程序导入 |
+
+- Manifest 中 `MainActivity` 系列注册了 `SEND / SEND_MULTIPLE / VIEW`，mime 为 `*/*`；
+- `DocImportActivity` 会先检查企业权限 `RestrictFunction.FuncImportDoc`，被限制时直接结束。
+
+### 40.2 系统文档导入
+
+- `DocImportFragment` + `DocImportViewModel`：
+  - 查询方式由 `KEY_QUERY_LOCAL_DOC_WITH_MEDIA_STORE_653` 控制：MediaStore 或直接文件扫描；
+  - 支持扩展名：`pdf`、`doc`、`docx`、`xls`、`xlsx`、`ppt`、`pptx`，开启 Markdown 实验后加 `md`；
+  - Tab 定义 `DocTab`：全部(0)、PDF(1)、PPT(2)、Word(3)、Excel(4)、Markdown(5)；
+  - “全部”按扩展名分桶，其余按对应扩展名过滤；
+  - 选中结果以路径列表回传：`intent_checked_path_list`，带 `parentSyncId` 目标目录；
+- 页面顶部还有文件搜索、本机目录浏览（`LocalDirectoryActivity`）、云盘/网络位置、PC 导入；
+- 文件权限由 `FileManagerPermissionCheckUtil` 申请；Android 11+ 使用 `MANAGE_EXTERNAL_STORAGE`/目录授权流程，未授权时展示权限引导。
+
+### 40.3 相册 / 图片导入
+
+- `ImportSourceSelectDialog` 是底部弹窗，入口：
+  - `ll_import_system`：系统相册/文件选择器；
+  - `ll_import_wx`：微信导入，条件为 `ABUtils.m111197OOoO()` 且微信已安装/绑定；
+  - `ll_import_pc`：PC 导入，受 `PcImportExp` 实验控制；
+  - `ll_security`：隐私/安全说明；
+- 系统相册路径调用 `ToolFunctionControl.importGallery(...)`，通过 `ImportGalleryInterface` 回调 `cancel/importImage/finishImport`；
+- 选中图片后逐张生成页面，EXIF 方向由导入流程读取并落到页面模型；
+- 图片和文档最终都进入 `MultiImageEditModel` / `DBInsertPageUtil` 的统一入库链路。
+
+### 40.4 PDF 导入
+
+- 统一入口 `PdfImportHelper`：
+  - `checkTypeAndImportByUri` / `checkTypeAndImportByPath`：本地 PDF；
+  - `checkTypeAndImportOfficeByUri/Path/Wx`：Office 文档；
+  - `isPdfUri` / `checkIsOffice`：按 MIME、扩展名和文件头判断类型；
+  - 支持批量 URI、路径、微信 `PdfItem`，以及 `PdfImportLoadingConfig` 进度配置；
+- `LocalPdfImportProcessor`：
+  1. 检查文件存在、PDF 是否加密；
+  2. 加密 PDF 弹密码框（`title_upload_pdf_pwd`），密码错误可重试；
+  3. 统计总页数，逐页渲染成图片，`publishProgress` 更新百分比；
+  4. 通过 `DBInsertPageUtil` 插页，更新 `pages/page_size`；
+  5. 完成后回调 `FinalDocMsg(uri, originalSize, originalPath, pageCount, isCsDoc)`；
+- 导入类型弹窗 `SetPdfImportTypeDialog`：
+  - `pdf`：保留为 PDF 文档；
+  - `convert_to_pic`：转成图片页；
+  - 选择结果由 `CloudOfficeControl.Ooo(...)` 记录，`PageListManager` 记忆用户选项；
+- PDF 页渲染有 `PdfImportRenderGuard`/`PdfiumGovernanceStageControl` 保护，避免大文件并发渲染 OOM。
+
+### 40.5 微信导入
+
+- 开关：`ABUtils.m111197OOoO()` + `ImportWechatPreferenceHelper`，后者读本地键 `key_int_local_using_wechat_deblur`，默认取服务端 `AppConfigJsonUtils.clarity_wechat`；
+- `ImportSourceSelectDialog` 点击微信入口后：
+  - 拉起微信小程序/文件选择，回调经 `WXEntryActivity` 返回；
+  - 文档交给 `WxDocImportManager`，图片交给 `ImportWechatUtil`；
+- `WxDocImportManager.PdfItem` 字段：
+  `fileId`、`isFinish`、`docTitle`、`syncDirId`、`docPath`、`fileType`（`OfficeEnum`）、`origin`；
+- 静态列表按 `fileId` 去重，已处理 id 持久化到 `sp_wx_file_id`；
+- 下载完成后按文件类型分流到 `PdfImportHelper`（PDF/Office）或图片导入；
+- 微信导入额外有清晰化/AI 去水印等后处理开关（`clarity_wechat`）。
+
+### 40.6 外部打开 / 分享进入
+
+- `externalopen` 包专门处理“其他 App 用扫描全能王打开文件”：
+  - `ExternalOpenActivity` / `ExternalOpenReceiverActivity` 接收 Intent，生成 `ExternalOpenTaskContext`；
+  - `ExternalOpenFileDetector` 先按扩展名/MIME 判断，再做文件头校验：
+    - DXF：`AutoCAD Binary DXF` 或包含 `SECTION`；
+    - OFD/EPUB：ZIP 内 `mimetype`、`OFD.xml` 等；
+    - PSD：Photoshop 文件头；
+    - TXT/CSV：文本 MIME 或扩展名；
+  - `ExternalOpenSupportMatrix` 限定可转换组合：
+
+| 源格式 | 目标 |
+|---|---|
+| TXT | PDF、Markdown |
+| CSV | Excel |
+| EPUB | PDF |
+| PSD | PDF、图片 |
+| DWG / DXF / OFD | PDF |
+
+  - `ExternalOpenConversionFacade/Factory` 执行转换，生成 `ExternalOpenConversionArtifact`；
+  - `ExternalOpenResultImporter` 在 IO 协程中把生成的 PDF/Excel/图片导入为文档；
+  - 失败/超限由 `ExternalOpenError`、`ExternalOpenLimitConfig` 控制，进度由 `ExternalOpenProgressController` 展示；
+- 文件夹快捷方式走 `MainMenuActivity.intent.folder.shortcut`；小程序分享走 `OtherShareInImgActivity`/`OtherShareInDocActivity`。
+
+### 40.7 对 PocketScan 的建议
+
+1. 优先实现三种导入：系统图片（Photo Picker）、系统 PDF、外部分享 `ACTION_SEND`。
+2. PDF 导入用系统 `PdfRenderer` 逐页渲染，提供“保留 PDF / 转图片”两个选项；加密 PDF 弹密码框。
+3. 图片导入批量选择，读取 EXIF 方向后再入库；不要自己实现文件管理器。
+4. 分享进入注册 `image/*`、`application/pdf` 与 `ACTION_SEND_MULTIPLE`，统一走一个 `ImportActivity`。
+5. 微信/PC/云盘导入不做；Office/EPUB/DWG/DXF/OFD 转换不做，依赖第三方库且收益低。
+6. 导入完成后复用现有的页面管理、裁剪和增强链路，不要为导入单独写一套编辑逻辑。
+
+## 41. 云同步细节
+
+### 41.1 同步前检查
+
+`SyncClient.checkCanSync(...)` 依次检查：
+
+1. Activity 是否有效、是否正在结束；
+2. 是否已登录；未登录弹登录框；
+3. 同步开关是否开启；关闭时提示并提供“打开同步”；
+4. 网络是否可用；
+5. 是否只允许 WiFi：移动网络下弹“使用流量同步”确认；
+6. 检查通过后才向 `SyncThread` 投递消息。
+
+- 手动同步和自动同步走不同消息：`101` 手动、`102` 自动；`100` 用于清除排队中的同步；
+- 同步页 `SyncPreference` 显示进度，进度 ≥100% 时标题变红并允许手动重试；
+- 网络恢复广播 `ConnectReceiver` / `NetWorkConnectReceiver` 会触发自动同步。
+
+### 41.2 同步线程与文件夹
+
+`SyncThread` 内部 `Handler` 消息：
+
+| what | 含义 |
+|---:|---|
+| 100 | 清除排队同步 |
+| 101 | 手动同步 |
+| 102 | 自动同步 |
+| 104 | 更新通知进度 |
+| 105 | 发送 `SyncEvent` |
+| 103 | 无操作 |
+
+- 每轮同步按文件夹推进：`CamScanner_Dir`（目录）、`CamScanner_Tag`（标签）、`CamScanner_Doc`（文档）、`CamScanner_Page`（页面）；
+- 每个文件夹对应一个 `AbstractSyncOperation`，带：
+  - `folderRevision`：客户端已知的文件夹版本；
+  - `updateFileNum`：本地待更新文件数；
+  - `needUpload/needDownload` 等标记；
+- 同步循环每种操作最多重试 3 次，关键错误：
+  - `351`：版本不是最新 → 把 revision 置 `-1` 后重试；
+  - `302`：目录冲突 → 先重新拉取目录，再重试上传；
+  - `315`：参数/JSON 错误 → 记录错误并停止该操作；
+  - 其他错误写入 `SyncStatus` 并中止当前文件；
+- 同步完成后更新恢复点：记录 Page/Doc/Tag 三个文件夹的版本号，下次从恢复点继续。
+
+### 41.3 状态与进度
+
+- `SyncStatus` 同时保存三组 `FolderState`（Tag/Doc/Page）和对应 `SyncState`，以及整体进度 `float`；
+- `SyncState` 提供错误码、重试延迟、是否成功等；
+- `SyncErrorCode` 把错误拆成三类：`jpgErrorCode`、`jpageErrorCode`、`jdocErrorCode`，便于下轮只重试失败对象；
+- 页面/文档表的 `sync_state`、`sync_extra_state`、`sync_ui_state` 由 `SyncUtil` 批量更新；`sync_ui_state` 主要驱动首页/文件夹的转圈和状态点。
+
+### 41.4 优先上传
+
+`PriorityUploadDocManager` 用 `PriorityQueue<PriorityUploadDocBean>` 管理待上传文档：
+
+- Bean 字段：`docId`、`type`（1/2/3 等级）、`title`、`priority`、`timestamp`；
+- 触发入口：
+  - 新建/拍摄文档：提高优先级；
+  - 分享/协作文档：提高优先级（`increaseSharePriority`）；
+  - 手动“立即同步”：最高优先级；
+  - 备份文件：按备份任务加优先级；
+- 队列按等级和时间戳比较，最近操作、分享中的文档先上传；
+- `setCurrentUploadingDocId` 记录当前正在上传的文档，避免重复并发。
+
+### 41.5 补偿同步
+
+`CompensateDocSyncManager` 处理“本地文档存在但云端页/文件缺失”的补偿：
+
+- 为每个文档生成 `CompensateDocTask`，包含 `minRevision`、`maxRevision`、类型等；
+- 调用 `TianShuAPI` 拉取指定 revision 区间的更新；
+- `FileSerialInstallDispatcher` 按文件名串行安装，避免同一文件并发写；
+- 单个任务等待超时 600s，失败后记录进度并允许下次重试；
+- 结果汇总为 `TaskSummary(allSuccess, pageCount, docCount)`，用于同步完成判断和埋点。
+
+### 41.6 图片下载
+
+`ImageDownloadControl`：
+
+- 单例 + 单一下载线程，同一时间只处理一个 `Request`；
+- 按文档 id 查页面，SQL 排序 `document_id, page_num ASC`；
+- 支持批量文档下载，进度回调 `0~99`，完成后 `100`；
+- 可取消；不允许“协作文档”和“非协作文档”混合下载；
+- 未登录/无网络时弹对应提示；
+- `SyncImgDownloadHelper` 负责缩略图与原图的下载调度，先取压缩图，需要时再拉原图。
+
+### 41.7 Office 文档同步
+
+`OfficeDocSyncManager`：
+
+- `OfficeDocUploader` / `OfficeDocDownloader` 分别处理上传与下载；
+- 监听器 `OfficeDocSyncListener.DownloadListener` 通过主线程 Handler 分发开始/进度/完成/失败；
+- `resetDownloadState` 按 `file_type IN (OfficeUtils.m74727oo())` 重置 `sync_ui_state`；
+- Office 文档与普通页面分开同步，避免大文件阻塞图片队列。
+
+### 41.8 自动上传（云存储/网盘）
+
+`AutoUploadThread` 是独立于 TianShu 的“文档自动上传到网盘”线程：
+
+- 查询 `need_auto_upload = 1 AND folder_type != 1` 的文档，按 `modified DESC` 处理；
+- 上传前检查：文档存在、图片下载完成、扫描完成、确认状态、缓存状态、网络；
+- 用 `UploadZipTask` 把文档打包成 zip，再交给 `UploadUtils` 上传到目标网盘；
+- 状态字段：`auto_upload_state`、`need_auto_upload`；
+- 失败处理：5MB 超限等错误会忽略并继续；致命错误停止并提示检查云设置；
+- 上传成功后删除临时 zip，必要时重新排队。
+
+### 41.9 对 PocketScan 的建议
+
+1. 不做账号体系和 TianShu 同步；做本地/WebDAV 备份即可。
+2. 备份状态用四态：`pending / uploading / synced / failed`，不要复刻 20 多个同步字段。
+3. 文档打包 zip + `manifest.json`（文档、页序、滤镜、OCR、边框），图片按 md5 内容寻址，便于增量备份。
+4. 上传队列用优先级队列：最近修改 > 手动备份 > 后台批量。
+5. 下载/恢复时按 manifest 重建文档，失败文件单独重试，不要整包回滚。
+6. 自动上传只保留“备份到 SAF/WebDAV”，跳过网盘 SDK 和多账号。
+
+## 42. 分享与打印细节
+
+### 42.1 分享面板与格式
+
+- 统一入口 `ShareHelper` / `ShareHelperV2`，参数 `ShareHelperParm`：docId、pageIds、入口来源、`ISharePanelClickListener`、是否批量等；
+- 分享面板顶部格式 `ShareTypeEnum`：
+
+| 格式 | cellType | VIP |
+|---|---:|---|
+| PDF | 555 | 否 |
+| Word | 556 | 是 |
+| JPG | 557 | 否 |
+| 长图 | 558 | 否 |
+
+- `ShareOptionsProvider` 根据文档类型选择面板工厂：
+  - 图片/普通文档 → `ShareImagesDocsFactory`；
+  - 单个 Office 文档 → `ShareSingleOfficeDocFactory`；
+  - 单个 PDF → `ShareSinglePdfDocFactory`；
+  - 多个 PDF → `SharePdfDocsFactory`；
+  - 图片转 Office → `ShareImg2OfficeFactory`；
+  - 混合类型 → `MixTypeDocsFactory`；
+- 面板同时组装 `ShareByFileOptions`、`ShareByMoreOptions`、`ShareByLinkOptions`、`ShareSelectConfigOptions`，由 `ShareOptionsParam` 控制显示与默认值。
+
+### 42.2 分享目标与渠道
+
+`ShareAppCompatibleEnum` 固定了一批应用渠道：
+
+| 渠道 | 包名 | 说明 |
+|---|---|---|
+| QQ | `com.tencent.mobileqq` | `JumpActivity` |
+| 微信 | `com.tencent.mm` | `ShareImgUI` |
+| 飞书 | `com.ss.android.lark` | `ShareActivity`，不支持多文件 |
+| WhatsApp / Business | `com.whatsapp` / `com.whatsapp.w4b` | 支持多图 |
+| Messenger / Lite | `com.facebook.orca` / `com.facebook.mlite` | 支持多图 |
+| Line | `jp.naver.line.android` | 支持多图 |
+| Viber | `com.viber.voip` | 支持多图 |
+| Kakao Talk | `com.kakao.talk` | 支持多图 |
+| Zalo | `com.zing.zalo` | 支持多图 |
+| Gmail / Outlook | `com.google.android.gm` / `com.microsoft.office.outlook` | 邮件类 |
+| Telegram | `org.telegram.messenger` | 链接分享 |
+| VKontakte | `com.vkontakte.android` | 链接分享 |
+| Email | 系统邮件 | `ACTION_SENDTO` |
+| Send to PC | 内置 | 电脑端拉取 |
+| Copy Link | 内置 | 复制链接 |
+| More | 系统分享面板 | `ACTION_SEND` |
+
+- `supportMul` 决定是否支持 `ACTION_SEND_MULTIPLE`；`isEmailApp` 只认 Gmail/Outlook；
+- 未安装应用会出现在“未安装列表”，并可跳转对应下载链接（`getDownloadLinkF`）；
+- 渠道实现位于 `share/channel/item/*`：微信、QQ、钉钉、企业微信、邮件、链接、发送电脑、更多。
+
+### 42.3 分享数据模式
+
+| 数据类 | 内容 |
+|---|---|
+| `SingleImageShareData` | 单张图片路径 |
+| `LongImageShareData` | 多页长图，`LongImageStitchClient` 拼接，默认 JPEG 质量 85，最大 100 页；按目标应用能力裁剪 |
+| `PdfShareData` | PDF 路径 + 目标 Activity 白名单 |
+| `SecurityImageShareData` / `SecurityPdfShareData` | 带安全水印/密码的图片或 PDF |
+| `SharePageProperty` | 页面 id、旋转、边框、滤镜、路径等 |
+| `ShareOtherArguments` | 分享标题、来源、附加参数 |
+
+- 长图分享前会调用目标 App 的图片数量上限，超出时提示或分批；
+- PDF/图片分享可附加水印、密码、页边距等参数（见 26 节）。
+
+### 42.4 链接分享与安全链接
+
+- 链接类分享：
+  - `ShareNormalLink`：普通链接；
+  - `ShareSecureLink`：安全链接，类型 `secure_link`，支持邮件主题、页面删除校验；
+  - `ShareQrCode`：二维码；
+  - `ShareCopyLink`：复制链接；
+  - `SendToPc`：上传后由电脑端下载；
+- `ShareDocLinkTask` 负责上传并生成链接，回调成功/失败；
+- `ShareLinkPdfSettingDialog` 提供链接分享的 PDF 设置：
+  - 是否带 CS logo；
+  - 是否发送给好友；
+  - 水印与页面设置；
+- `ShareOptimization` 的上传细节见 26.3：`.jpage`、图片、office JSON 三类对象并发上传，失败可中断。
+
+### 42.5 分享前压缩
+
+- 图片压缩 `ImageCompressActivity`：
+  - 两段式：`ImageCompressSelectFragment`（选择页/质量）→ `ImageCompressPreviewFragment`（预览/确认）；
+  - MVI：`ImageCompressIntent/Action/State`；
+  - 压缩器 `ImageCompressHelper`，支持安全水印 `SecurityWaterMarkModel`；
+- PDF 压缩 `PdfCompressActivity`：
+  - 同样两段式 `PdfCompressSelectFragment` → `PdfCompressPreviewFragment`；
+  - `PdfCompressHelper` 负责实际压缩；
+- 压缩结果可“另存为新文档”或直接分享。
+
+### 42.6 打印
+
+- 入口 `PrintNavigation`：
+  - 判断 `PrintUtil.m8215580808O()`（是否支持 App 内打印）；
+  - 不支持时直接进系统打印 `SystemPreviewActivity`；
+  - 支持时弹 `PrintTypeDialog`，提供“App 内打印 / 系统打印 / 购买打印机”；
+- App 内打印：`PrintUtil.printDocImpl` → `PrintAssistActivity` → `GpyDelegateImpl` / Quyin printkit；
+- 系统打印：`SystemPreviewActivity` → `SystemPreviewFragment` → `CsPrintImageAdapter`（`PrintDocumentAdapter`）；
+- 打印内容类型：`PRINT_CONTENT_NORMAL`、`PRINT_CONTENT_PAPER`、`PRINT_CONTENT_OFFICE`、`PRINT_CONTENT_CERTIFICATE`，分别对应不同促销配置；
+- `PrintHandleHook` 通过代理 `android.print.IPrintManager` 和 `PrintDocumentAdapterDelegate` 的 Handler，拦截系统打印调用（用于进度/水印等增强）；
+- `PrintUtil` 还会处理页面降采样、黑白转换、方向与 fit/fill 缩放（详见 26.4）。
+
+### 42.7 对 PocketScan 的建议
+
+1. 分享用系统 `ACTION_SEND`/`ACTION_SEND_MULTIPLE` + FileProvider 即可，不必枚举上百个渠道；最多额外做“微信/QQ/邮件/发送到电脑”快捷入口。
+2. 分享格式保留 PDF、JPG、长图三种；Word 转档不作为本地能力。
+3. 分享前提供简单压缩选项：原图 / 高质量 / 小体积，映射为 JPEG 质量与最长边限制。
+4. 安全链接、二维码、复制链接不做；如需要，可生成带密码的 zip。
+5. 打印只接系统 Print Framework，自定义 `PrintDocumentAdapter`，复用 26.4 的降采样/黑白/缩放策略；不接第三方打印 SDK。
+6. 水印开关复用 `WatermarkStamper`，不做会员额度体系。
+
+## 43. 账号与登录体系
+
+### 43.1 登录方式与上次登录跳转
+
+- 登录类型由 `LoginType` 枚举定义：
+
+| 枚举 | type 字符串 | 含义 |
+|---|---|---|
+| `WE_CHAT` | `we_chat` | 微信登录 |
+| `VALIDATE_CODE` | `validate_code` | 验证码登录 |
+| `EMAIL` | `email` | 邮箱 |
+| `PHONE` | `phone` | 手机号 |
+| `A_KEY` | `a_key` | AKey / 企业密钥 |
+| `GOOGLE` | `google` | Google |
+| `NO_RECORD` | `no_record` | 从未登录 |
+
+- 上次登录方式写入 `PreferenceUtil` 的 `last_login_type` 键：
+  - 登录成功后 `recordLastLoginType(LoginType)`；
+  - `hasNeverLogged()`、`isMobileLastLogin()`、`isEmailLastLogin()`、`isGoogleLastLogin()`、`isWeChatLastLogin()`、`isAKeyLastLogin()` 供登录页做默认入口与自动跳转。
+- 登录方式页 `LoginWaysFragment`：
+  - 提供 Google、手机号、邮箱三条入口，并按上次登录方式自动定位；
+  - Bundle 参数 `forbid_auto_jump` 可禁止自动跳转；Companion 还有静态开关控制 Google 入口的显隐/位置；
+  - 隐私协议由 `RCNPrivacyChecker` 校验，协议文案由 `AccountProtocolHelper` 绑定；`AgreementInterface` 负责勾选状态与登录按钮可用性；
+  - 布局会根据 Google 服务可用性调整（`AccountUtils.m11072708O8o0()` 时把协议区挂到 `ll_google` 下方，否则挂到底部）。
+- 登录路由统一走 `LoginRouteCenter` + `LoginMainArgs` + `CSLoginCaller`，宿主为 `LoginMainActivity`；各业务只传来源与参数，不直接拼登录页。
+- 二维码登录确认 `QrCodeConfirmLoginFragment`：
+  - 参数：`qr_id`、`qr_push_body`（HashMap）、`qr_push_error_tips`、`extra_web_login_from`；
+  - 点击登录后调用 `QrWebLogin.m36451o(qrId, body)`，返回码语义：
+    - `0` 成功，Toast 后按来源路由或 `setResult` 回传；
+    - `206` 账号登录信息异常，弹“重新登录/取消”对话框；
+    - `109` 使用服务端下发的 `qr_push_error_tips` 提示；
+    - 其他失败统一提示扫码失败；
+  - 来源码：`80081 cscan`、`80082 cs_ocr_result`、`80083 CSShare`、`80084 CSMore`、`80085 CSscantologin`、`80086 CSscantologinPop`、`80087 CSTaskCenter`、`80090 Office PC 编辑`、`80092 PC 导入`。
+
+### 43.2 多账号切换
+
+- 入口 `SwitchAccountActivity`，ARouter 路径 `/account_api/switch_account_list`，参数 `extra_from`；若 `AccountSwitchAbUtils.m110500080()` 关闭则直接 `finish()`。
+- `SwitchAccountViewModel`：
+  - 从本地凭证池读取 `AccountCredential` 列表，按最近使用排序；
+  - 最多保留 5 个账号：`CollectionsKt.m118942OoO8o8(credentials, 5)`；
+  - 状态 `SwitchAccountUiState`：`accounts`、`canAdd`（数量 < 5）、`isLoggedIn`、`currentUid`、`isSwitching` 等；
+  - 切换前检查网络（`NetworkMonitorManager.OoO8()`），并用 `isSwitching` 防重入；
+  - 若当前正在同步，先弹“中断同步并切换”确认，确认后走 `onInterruptSyncConfirmed`；
+  - 登录成功回调 `onAddAccountLoginSucceeded`、`onReloginSucceeded`，失败/切换结果由事件 Channel 发出；
+  - 删除账号 `removeAccount(uid)` 同时清理本地凭证。
+- 切换执行链：
+  - `SwitchLoginController` 负责真正切换登录态与修正 API 域名；
+  - `PasswordFreeLoginHelper` 尝试免密登录；
+  - `SwitchResult` 状态：`Success`、`TokenExpired`、`Deregistered`、`CredentialBroken`、`NetworkError`、`RiskOrError`；
+  - 凭证模型 `AccountCredential` 字段：`uid`、`loginType`、`accountName`、`areaCode`、`accountType`、`nickName`、`tokenPwd`、`password`、`clientId`、`avatarUrl`、`wechatNickName`、`wechatAvatar`、`lastLoginTime`、`bindInfo`、`isLastLoginAccount`、`isActive`；
+  - 凭证持久化：`AccountCredentialDbHelper` / `AccountCredentialDao` / `AccountCredentialRow`，字段经 `CredentialFieldCipher` 加密；`LoginArchiver`、`CurrentAccountSeeder` 负责归档与首启种子。
+- “切换账号 / 退出登录”二选一对话框为 `SwitchOrLogoutDialogFragment`，仅在 AB 开启且凭证数 > 1 时出现；否则直接走退出流程。
+
+### 43.3 账号管理（绑定 / 改绑 / 昵称 / 注销）
+
+- `MyAccountFragment` 的账号设置项（`SettingPageRightTxtLinear.itemType`）：
+
+| itemType | 功能 | 处理 |
+|---|---|---|
+| 0 | 昵称/账号 | 有登录态进资料编辑，否则拉起登录 |
+| 1 | 会员权益 | 购买/续费页 |
+| 2 | 微信 | 绑定/解绑 |
+| 3 | 修改密码 | `/me/change_password` |
+| 4 | 教育认证 | H5 |
+| 5 | 云存储 | 扩容/兑换 |
+| 6 | 积分 | 积分页/购买积分 |
+| 7 | 传真余额 | 传真充值 |
+| 8 | 优惠券 | 权益页或 H5 |
+| 9 | 更换图标 | 图标选择 |
+| 12 | 订阅管理 | Stripe 订阅管理 |
+| 13 | 登录设备 | `SettingsActivity` 第 5 页 |
+| 14 | 账号管理 | `SettingsActivity` 第 6 页 |
+| 15 | 切换账号 | `/account_api/switch_account_list` |
+
+- 底部登录/退出项（`SettingLogInOrOut.itemType`）：`10` 退出登录、`11` 登录、`15` 切换账号。
+- 退出前若同步线程仍在运行（`SyncThread.m919700()` / `o0O0()`），先弹强制退出确认，再调用 `LogoutAccountDataTask`。
+- `ChangeAccountFragment`：
+  - 通过 `BindListResData` 展示手机、邮箱、微信、Google 的绑定状态；
+  - 已绑定项可“更换”，未绑定项可“去绑定”；
+  - 改绑手机/邮箱走 H5：`&type=mobile|email&had_low_purchase=0/1`；
+  - 昵称编辑对话框限制 16 个字符，空昵称不提交；
+  - 页面底部提供“删除账号”入口，跳注销流程；
+  - 静态字段暂存改绑结果：`f67033o008808`（区号）、`f129064o880`（手机号）、`f67034o08`（邮箱）。
+- 注销首页 `CloseAccountHomeFragment`：
+  - 说明文案区分“普通注销”和“含真实签署文档注销”；
+  - 展示不可注销原因（位掩码）：`801` 存在真实签署文档、`802` 企业/团队、`804` 订阅未取消、`808` 其他；
+  - 请求注销返回码：`200` 成功进入确认页；`5xx` 服务不可用；`746` 账号异常；`801` 允许继续；其他进入失败页；
+  - 失败页 `FailCancelAccountFragment` 按位展示原因，并提供“管理订阅”链接与“联系我们”入口。
+- `LogoutAccountDataTask` 本地清理顺序（对 PocketScan 有参考价值）：
+  1. 停止同步线程并等待（最多 60s）；
+  2. 更新或删除 `Documents.SyncAccount` 的 `account_state`；
+  3. 清空商品/权益缓存 `CSProductServices.clearProductMap()`；
+  4. 移除账号相关 SharedPreferences：`Account_ID`、`account_login_password`、`token_Password`、`KEY_NICK_NAME`、`Account_UID`、`Area_Code`、`Account` 及大量同步混淆键；
+  5. `WebStorage.deleteAllData()`、`AccountUtil` 置空、同步状态复位；
+  6. 重置新手任务、广告入口、间隔任务、备份状态、企业数据切换；
+  7. 最后发 `LoginOutEvent`，必要时重新拉起登录页。
+
+### 43.4 登录设备与账号列表接口
+
+- 设置页入口由 `MyAccountRepo` 控制：
+  - `itemType 13` 登录设备：仅登录态、非企业、非定制渠道时展示，右侧“查看设备”；
+  - `itemType 14` 账号管理：需 `AppConfigJsonUtils.m915128o8o().multi_account.display_entrance == 1`，且本地 `SyncAccountDao` 记录数 > 1。
+- 登录设备 `DeviceListViewModel`：
+  - 查询：`GET {api}/get_device_token_list`，参数 `token`、`client_app`；
+  - 删除：`GET {api}/set_device_offline`，参数 `token`、`offline_client_id`、`offline_device_id`；
+  - `DeviceLoginBean` 字段：`client_id`、`device_id`、`client_name`、`client_ip`、`current_device`；
+  - 列表把 `current_device == 1` 排在最前，当前设备行不显示删除按钮；
+  - 删除前二次确认，成功后本地移除并刷新。
+- 账号管理 `AccountManagementViewModel`：
+  - 查询：`POST {api}/bind_list_by_uid`，参数 `device_id`、`token`、`client_id`、`client_app`，请求体为 uid 列表（`AESEncUtil.EncType.SecurityCheck` 加密后逗号拼接）；
+  - 响应 `HashMap<uid, AccountLoginData>`；
+  - `AccountLoginData`：`uid`、`login_time`、`bind_list`；
+  - `BindInfo`：`type`（`mobile` / `email` / `wechat` / `google` / `apple`）、`account`、`nickname`；
+  - 列表分“当前账号”和“其他账号”两段，当前账号高亮；
+  - 登录时间按语言格式化：俄语 `dd.MM.yyyy`、中文 `yyyy年MM月dd日`、其他 `MM/dd/yyyy`；
+  - 每个账号还统计本地文档数（`SyncAccountDao` + `DocumentDao`）。
+- `AccountListItem` 为账号列表行模型，包含分组标题、账号标题、绑定摘要、登录时间、文档数、是否当前账号等字段。
+
+### 43.5 登录态抽象
+
+- `AccountListener` 定义账号层对外能力：
+  - `getAccountType()`、`getTokenPwd()`、`mo912778o8o()`（账号标识）、`mo91280888()`（UID）；
+  - `Oo08()` / `oO80()` / `mo91275080()` 表示登录、同步、企业等状态；
+  - `O8(long)` 更新账号 ID，`mo91278o00Oo(SyncApi.SyncProgress, Vector)` 回传同步进度。
+- 业务侧统一通过 `SyncUtil` 判断登录态（`m92074O8oOo8O`）、取 UID/Token/区号；账号偏好分散在 `AccountPreference`、`PreferenceHelper`、`PreferenceUtil` 三套。
+- 设备信息接口 `DeviceInfoResponse` 为 `ret/data/err` 结构，`DeviceInfoResponseData` 仅含 `device_info`，`DeviceInfoData` 仅含 `is_first_day`，用于判断设备首日。
+
+### 43.6 对 PocketScan 的建议
+
+1. PocketScan 定位单机工具，不做多账号体系；如未来接入账号，优先系统账号或自建 OAuth，不做“5 个凭证 + 免密切换”。
+2. 本地可保留一个“账号资料”页（昵称、头像、绑定状态占位），不实现真实绑定与设备管理。
+3. 退出登录只做本地数据清理，参考 43.3 的清理顺序：先停后台任务，再删账号表、偏好、WebView 存储与缓存。
+4. 注销流程保留“不可注销原因 + 二次确认”，但不接服务端检查；本地可提示“先导出文档/关闭同步”。
+5. 登录设备、账号管理、二维码登录、订阅管理均依赖云端，不在 PocketScan 复刻范围内。
+
+## 44. 本地文件备份（BackUp）
+
+> 这里的“备份”不是应用数据备份/恢复，而是把手机里的 PDF、Word、Excel、PPT 自动收录进扫描全能王的“备份”文件夹，并跟随账号同步上传到云端。`AndroidManifest` 中 `allowBackup=false`，系统级备份被关闭。
+
+### 44.1 入口与开关
+
+- 入口 Activity：`BackUpActivity`，ARouter 路径 `/backup/main`；
+  - Extra `arg_to_setting_page=true` 时直接展示 `BackUpSettingFragment`，否则展示 `BackUpMainFragment`；
+  - 进入前校验企业权限 `RestrictFunction.FuncBackupsData`（参数 `data_backup`），受限则直接结束。
+- 开关/实验：`BackUpExp` 读取服务端 AppConfig 的 `show_backup`：
+  - `1`：完整备份功能；
+  - `2`：简化/入口变体（首页仍展示云空间）；
+  - 定制渠道 `VendorHelper.m112393888()` 下关闭。
+- 自动备份总开关：`BackUpHelper.m30462O00()`，默认 `false`；
+  - 首次进入设置页 `m304550O0088o()` 会把 `pdf/word/excel/ppt` 四种类型一次性写入偏好，并把 `key_type_backup_initted` 置 false；
+  - 仅移动网络开关：`key_switch_auto_backup_with_mobile`，默认 `false`，关闭时只在 Wi-Fi 下自动备份；
+  - 云空间提示：`key_backup_show_cloud_space`，默认 `true`，可手动关闭首页云空间卡片。
+
+### 44.2 扫描条件与去重
+
+- 支持类型（`BackUpManager.OoO8`）：
+  - PDF：`pdf`；
+  - Word：`doc`、`docx`；
+  - Excel：`xls`、`xlsx`；
+  - PPT：`ppt`、`pptx`。
+- 两条扫描路径：
+  - `queryForTrace`：扫描全部支持类型；
+  - `queryAllDocsByMediaStore`：只扫描用户在设置里勾选的类型。
+- 扫描实现：
+  - 通过 MediaStore 查询文档文件，封装为 `LocalDocItem`（路径、修改时间等）；
+  - 过滤不存在的文件；
+  - 计算文件 MD5 去重；
+  - 再排除偏好中已记录的 MD5，避免重复收录。
+- 已备份记录（按账号隔离，键名由 `SyncUtil.m921380OO8(context)` 加前缀）：
+  - `key_saved_backup_files_md5`：已收录文件的 MD5 集合；
+  - `key_saved_backup_files_title`：已收录文件所在目录集合；
+  - `key_backup_success_time`：上次成功备份时间（本地化日期 + `HH:mm`）；
+  - `key_backup_pdf_preview_tip`：记录 `yyyyMM`，用于控制 PDF 预览提示的每月展示。
+
+### 44.3 备份目录与导入队列
+
+- 目录结构：
+  - 根目录固定 `dir_backup`，显示名为“备份”；
+  - 设备子目录 `dir_backup_<md5(deviceId) 前 6 位>`，避免多设备互相覆盖；
+  - 子目录标题为 `Build.BRAND + " " + Build.MODEL`。
+- 启动流程 `BackUpManager.startLoadData`：
+  1. 打开自动备份开关，重置本次进度；
+  2. 可领取备份礼包；
+  3. 状态置 `Searching(!hasSavedMd5)`；
+  4. 后台同时执行两条扫描，合并结果并清空待处理列表；
+  5. 若无待备份文件：有历史成功时间则 `Completed(false)`，否则 `NoBackUpFiles`；
+  6. 否则下标归零，进入 `m30482o0OOo0()`：确保 `dir_backup` 与设备子目录存在，然后从第一个文件开始导入。
+- 单文件导入：
+  - 用 `PdfImportHelper.checkTypeAndImportOfficeByPath(..., importOriginPdf=true)` 导入，自动识别 PDF/Office；
+  - 导入完成后调用 `PriorityUploadDocManager` 标记优先上传，并首次注册 `BackUpSyncDocUploadImpl` + `SyncThread` 触发云同步；
+  - 每个文件处理完推进下标，直到全部完成，写入成功时间；
+  - 失败/加密文件会走 `onExcludeEncrypted` 等回调结束当前项。
+- 统计日志：按 `pdf_num`、`ppt_num`、`excel_num`、`word_num` 上报本次扫描数量。
+
+### 44.4 状态机与界面
+
+`BackUpStatus` 状态：
+
+| 状态 | 含义 | 界面表现 |
+|---|---|---|
+| `Init(netUnavailable)` | 初始/不可自动备份 | 无网络提示或“开启自动备份” |
+| `Searching(hasNoHistory)` | 正在扫描本机文件 | 搜索图标 + 旋转动画 |
+| `BackUpping(index, total)` | 正在逐文件备份/上传 | 进度“index/total”，可暂停 |
+| `Pause` | 用户暂停 | 显示“继续” |
+| `OtherSyncing` | 其他同步任务占用 | 提示稍后 |
+| `Completed(cloudFull)` | 完成 | `cloudFull=true` 提示云空间已满并引导扩容；否则显示成功时间 |
+| `NoBackUpFiles` | 没有可备份文件 | 空状态提示 |
+
+- 状态判断工具：`BackUpStatusKt`：
+  - `isBackUpping`：仅 `BackUpping`；
+  - `isCompleted`：仅 `Completed`；
+  - `canAutoStart`：`Init/Completed/NoBackUpFiles` 且自动开关开启、Wi-Fi 或允许移动网络。
+- `BackUpStatusView` 是可在导入页复用的状态条：
+  - 按钮按状态切换“暂停/继续/刷新/设置/打开/扩容”；
+  - PDF 导入页通过 `startLoadDataInImportPage` 回调直接拉起备份；
+  - 进入设置页：`/backup/main?arg_to_setting_page=true`；
+  - 云空间满时引导 `Function.NONVIP_EXPANSION` 购买。
+- 自动启动 `BackUpManager.m30471O8ooOoo()` 条件：
+  - 实验开启、已登录、有存储权限；
+  - 云空间使用率 < 100%；
+  - 当前状态为 `Init/Completed/NoBackUpFiles`；
+  - 自动开关开启且网络满足“Wi-Fi 或允许移动网络”。
+
+### 44.5 对 PocketScan 的建议
+
+1. PocketScan 已实现简化版“本机文档收录”：多选 PDF/图片，按“URI + 大小 + 文件名”去重，逐个导入为独立文档；不做文件夹自动扫描、云上传与账号前缀目录。
+2. 说明：Android 16 的 `ACTION_OPEN_DOCUMENT_TREE` 在该机型上会拒绝授权文件夹（“无法使用此文件夹”），因此改用 `OpenMultipleDocuments` 多选文件，避免依赖目录树授权。
+3. 保留“自动备份 / 仅 Wi-Fi”开关可作为后续增强；若要做，扫描范围建议限定用户选定目录或相册。
+4. 状态机可复用 `Init/Searching/BackUpping/Pause/Completed/NoBackUpFiles`，去掉云空间与扩容分支。
+5. 若需要真正的应用数据备份，另做“导出 zip（数据库 + 页面图片 + 偏好）”，不要依赖系统 `allowBackup`。
+
+## 45. 图片修复 / 上色（ImageRestore）
+
+### 45.1 入口与两种模式
+
+- 拍摄模式：`CaptureMode.IMAGE_RESTORE`，对应 `ImageRestoreCaptureScene`；
+- 两种子模式由 `action_restore_type` 区分：
+  - `0`：照片修复（老照片/黑白照片增强）；
+  - `1`：照片上色（colorize）。
+- 拍摄页顶部可切换“修复 / 上色”，并用 `PreferenceHelper` 记录上次模式与新手引导是否已展示；
+- 引导浮层包含前后对比图、示例入口、开始按钮与“不再提示”复选框；
+- 示例页 `ImageRestoreIntroductionActivity`：
+  - 按国家/渠道选择不同示例图（国内、英文、通用）；
+  - 修复模式展示 2~3 组前后对比，上色模式展示 1 组；
+  - 点击“开始修复 / 开始上色”返回拍摄页并继续。
+- 支持两条输入路径：
+  - 相机拍摄：`restore_shutter_button`；
+  - 相册导入：`restore_import`，走系统选图，再复制到应用临时目录。
+- 拍摄/导入前会做登录合规检查 `LoginForComplianceDialog`；未登录时先拉起登录。
+
+### 45.2 裁剪与额度提示
+
+- 拍摄或导入后进入 `ImageEditActivity`，承载 `ImageRestoreTrimFragment`；
+- 裁剪页能力：
+  - 自动边框：`ScannerUtils.decodeImageS` + `detectImageS` 检测四角；
+  - 手动边框：`ImageEditViewLayout` 拖动四角，放大镜 `MagnifierView` 辅助；
+  - 左转/右转、自动/手动边框切换；
+  - 记录裁剪框与旋转角，裁剪参数未变化时直接复用上次结果，避免重复请求。
+- 额度体系：
+  - `UserPropertyAPI.oO80()` 返回 4 个整数，分别用于上色余额、修复余额及对应上限；
+  - 非会员显示“剩余 N 次”提示条，并可点击升级；
+  - 服务端配置 `image_quality_restore_count` 控制免费次数，缺省 20；
+  - 购买入口按模式区分：`Function.IMAGE_RESTORE` / `Function.IMAGE_RECOLOR`，来源 `FROM_IMAGE_RESTORE` / `FROM_IMAGE_RECOLOR`。
+- 点击“下一步”时：
+  - 先检查网络；
+  - 修复模式在余额为 0 时直接拉起购买；
+  - 否则先做 `IPOCheck`，再发起云端处理。
+
+### 45.3 云端调用与错误处理
+
+- 接口：`/image_quality_restore?platform=android&cs_ept_d=...`，上传裁剪后的图片；请求带 UUID，用于取消/去重；
+- 处理中显示 `ProgressWithTipsFragment`，可取消；取消后丢弃迟到的回调；
+- 成功返回：
+  - `imagePath`：修复/上色后的图片；
+  - `imageOnlyTrim`：裁剪后的原图，用于结果页“修复前”对比。
+- 错误码：
+  - `103`：额度不足，提示剩余次数并引导购买；
+  - `200`：图片过小或未产出结果，直接结束；
+  - 其他：上报 `CSRestoreWrong`，提示“服务器错误”。
+- 内容安全：命中敏感内容时弹提示，提供“反馈”入口（`/me/feed_back`，类型 `LAB-Restore`，附图片路径）。
+
+### 45.4 结果页与保存
+
+- `ImageRestoreResultActivity` 入参：
+  - `ParcelDocInfo`：目标文档信息；
+  - `PagePara`：`imagePath`（修复后）、`imageOnlyTrim`（裁剪原图）、`rawPath`、`rotation`、裁剪框；
+  - `extra_from`（`image_restore` / `colorize`）、`extra_from_import`、开始加载时间。
+- 对比控件 `DragCompareImageView`：
+  - 底图绘制修复后图片，上层按拖动比例裁剪绘制原图；
+  - 中间滑动块使用 `icon_sliding_block_horizontal`；
+  - 左上/右上绘制“修复前 / 修复后”或“上色前 / 上色后”标签；
+  - 底部提示“拖动滑块查看对比”，首次进入有位移动画；
+  - 拖动回调上报 `CSImageRestoreResult/drag_slider`。
+- 操作：
+  - 保存：把结果页图片插入文档（新建或已有），生成原图/裁剪图/缩略图路径与宽高，新文档自动打“照片”标签并触发同步；
+  - 再拍一张：保存当前结果后返回拍摄；
+  - 分享：`BottomImageShareDialog`，支持微信/朋友圈/QQ/WhatsApp/Line/Messenger/Twitter/Facebook/更多；非会员分享会叠加 `CamScanner_ImageRestore` / `CamScanner_Recolor` 水印；
+  - 推荐：分享并附带推荐文案；
+  - 保存到相册：`ShareSaveDCIM`。
+- 返回键：弹“退出后本次修复不保留”确认框；
+- 标题：默认取原文件名或“图片增强”，支持重命名，走敏感词校验。
+
+### 45.5 对 PocketScan 的建议
+
+1. 云端修复/上色不复刻；可做本地“老照片增强”滤镜（对比度、去噪、锐化、暖色），或后续接入自建模型。
+2. 结果页的前后对比滑杆值得复用：原图与处理后图片叠放，按拖动比例裁切，配“前/后”标签与首次动画。
+3. 保存链路可简化为：写入当前文档一页 + 保存到相册 + 系统分享。
+4. 额度、会员购买、免费水印与推荐分享均依赖账号/商品体系，不在 PocketScan 范围内。
+
+## 46. 会员 / 订阅 / 支付体系
+
+### 46.1 权益与功能位
+
+- 权益分层：普通用户、会员（Premium）、PDF VIP、企业/VIP 账号；积分为独立商品 `ProductEnum.POINT`；
+- 免费体验：7 天试用、1 元试用、首购礼包、硬件捆绑优惠券（`HardwareVipBundleCN`）等；
+- 功能位 `Function` 是购买入口的统一枚举（上百项），按场景分几类：
+  - 文档能力：`PDF_TO_WORD`、`PDF_TO_EXCEL`、`PDF_TO_PPT`、`OCR`、`WORD_EXPORT`、`EXCEL_EXPORT`、`FROM_HD_SCAN`；
+  - 水印/安全：`ADD_WATERMARK`、`PDF_WATERMARK_FREE`、`REPEAT_WATERMARK`、`FROM_SECURITY_MARK`、`PDF_PASSWORD`；
+  - 云与空间：`CLOUD_UPGRADE`、`ICLOUD_SPACE`、`FROM_FUN_AUTO_UPLOAD`、`SYNC_CLOUD_STORAGE_LIMIT`；
+  - 图片能力：`IMAGE_RESTORE`、`IMAGE_RECOLOR`、`DE_MOIRE`、`PICTURE_WATERMARK_FREE`；
+  - 证件/票据：`ID_CARD`、`FROM_CERTIFICATE_*`、`SCAN_BILL`、`SCAN_BOOK`；
+  - 入口/运营：`MARKETING`、`MAIN_WEEK`、`CS_NEW_COUPON_POP`、`VIP_UPGRADE`、`BUBBLE_VIP_EXPIRES`。
+
+### 46.2 支付渠道与商品
+
+- 支付渠道码（`payway`）：
+  - `4`：Google Play / Google Pay（默认）；
+  - `1`：支付宝；
+  - `2`：微信；
+  - `13`：华为 HMS；
+  - `16`：抖音支付；
+  - `99`：自动选择（优先 Google Play，未安装则 HMS）。
+- 商品模型 `QueryProductsResult.ProductItem`：
+  - `productId`：一个商品可对应多个渠道商品 ID；
+  - `price_info`：首购价、原价、币种；
+  - `consume`：`PayTypeUtils.O8()` 区分订阅与一次性消耗品；
+  - `propertyId`：权益属性，用于判断是否是会员类商品；
+  - `quitPurchaseProcess`：登录/切换账号时中断购买。
+- 商品查询由 `CSProductServices` 统一负责：`initRequest`、`requestProductData`、`getProductItem(productId, payType)`、`getFirstCompatItem`（找当前渠道可用商品）、`getProductId`。
+- 计费类型：订阅（subscription）与消耗品（consume）分别上报 `PurchaseTrackerUtil`。
+
+### 46.3 购买入口与主流程
+
+- 业务侧统一走 `PurchaseSceneAdapter`：
+  - `purchaseVip(activity/fragment, PurchaseTracker, requestCode)`；
+  - 内部转给 `CSMarketServices.purchaseVip(...)`，由市场模块决定购买页/弹窗/引导页；
+  - 请求码用于各业务区分回调（如 100/101/102/103/105）。
+- `CSPurchaseClient` 是购买流程的核心封装：
+  1. 初始化：注册商品加载、支付环境探测（支付宝/微信/Google Play/HMS/抖音是否安装）；
+  2. 登录拦截：未登录先走 `LoginHelper` 一键登录；购买后未登录则提示绑定手机号；
+  3. 商品选择：校验 `ProductResultItem`、渠道兼容性、首购价；
+  4. 下单：`CSPayConfiguration` + `PayOrderRequest` 创建订单并监听 `LivePayResponse`；
+  5. 结果处理：`UpdateVipTask` 刷新 VIP 等级，按商品类型分发（会员/积分/电子签名/水印/硬件礼包）。
+- `LivePayResponse` 关键返回码：
+  - `20010`：成功；
+  - `800010`：需换新商品 ID 重新下单（1 元试用等）；
+  - `900010`：购买失败/低价限制，弹限制提示；
+  - `20012`：可重试。
+- 成功后的 UI：
+  - 会员：升级成功弹窗、7 天试用成功弹窗、去权益页；
+  - 积分：Toast“购买成功”、未登录提示绑定；
+  - 水印：购买成功后刷新水印权益；
+  - 电子签名：购买成功后结束当前页；
+  - 硬件礼包：按 `pay_success_pop_flag` 展示优惠券/购买引导。
+- 失败/异常：网络错误、商品不可用、平台限制、支付取消分别上报并提示；购买页关闭规则由 `CSPurchaseClient.m83052oO()` 按当前 Activity 类型判断（主界面、文档页、WebView 等不关闭）。
+
+### 46.4 订阅管理（Stripe）
+
+- 设置页“订阅管理”入口：`StripeSubscriptionManagementActivity/Fragment`；
+- 数据模型 `StripeSubscriptionModel`：
+  - `sub_id`、`category`、`subscription_name`；
+  - `amount`、`currency`；
+  - `expire_time`、`next_time`；
+  - `isSubscribe`；
+  - 周期单位常量 `day/month/year`。
+- ViewModel：
+  - `querySubscription()`：查询当前订阅；
+  - `cancelSubscription(subId)`：取消订阅；
+  - 两者均为 Flow + IO 调度，Fragment 负责列表/取消确认弹窗/结果提示。
+- Web 侧支付成功通过 `StripePaySuccessControl` 桥接：H5 action `stripe_pay_success` → `activity.setResult(-1)`，返回设置页刷新权益。
+- 取消订阅有二次确认弹窗 `StripeCancelSubscriptionDialogFragment`，成功后刷新列表。
+
+### 46.5 H5 购买桥（PremiumBuy）
+
+- WebView 内购买由 `PremiumBuy` 处理：
+  - 渠道字符串映射：`alipay` → 1、`wechat` → 2、`douyinpay` → 16、其他 → 4（Google Play）；
+  - 向 H5 回传 JSON：`product_id`、`intsig_key`（登录 token 加密）、`encrypt_uid`、`status`（成功 1/失败 2）、`ret`、可选 `recall_flag`；
+  - 通过 `webViewFragment.oO0o(json)` 注入 JS 回调；
+  - 2 秒防重入，避免 Web 侧连续触发下单。
+
+### 46.6 对 PocketScan 的建议
+
+1. 不做支付、订阅、积分、优惠券与会员权益；PocketScan 定位离线工具，全部功能默认可用。
+2. 不引入免费水印/次数限制/云空间配额，避免把核心能力做成付费墙。
+3. 若未来需要赞助/买断，只做一次性的应用内购买或捐赠入口，不复刻渠道分发、首购价、试用、恢复购买和多层权益。
+4. 订阅管理、Stripe、H5 购买桥均依赖账号与服务端，不在复刻范围。
+5. 可借鉴的只有“功能位枚举”的组织方式：用统一入口标识记录用户从哪个功能发起操作，便于本地埋点与后续扩展。
+
+## 47. 逆向覆盖范围小结
 
 | 链路 | 状态 | 文档章节 |
 |---|---|---|
@@ -2086,11 +3358,11 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | 证件扫描模式 | 采集链与拼版模板完整；PocketScan 已实现身份证版 | 16 |
 | 页面场景分类 | 两套体系与 50 类标签完整；PocketScan 已实现 OCR 智能标题 | 17 |
 | 二维码 / 条码 | 双引擎与 17 种格式完整；PocketScan 已实现页面二维码识别 | 18 |
-| 白板 / 书写垫 | 书写垫背景替换依赖 native；PocketScan 已实现白板滤镜 | 19 |
+| 白板 / 书写垫 | 书写垫背景替换依赖 native；PocketScan 已实现白板增强滤镜与手写标注 | 19、21.6 |
 | OCR | 接口与架构完整，模型不可复用 | 11 |
 | PDF 导出 / 文本层 | 完整（API 层），业务调用在 Flutter 侧 | 12 |
 | PDF 导入 / 读取 | API 完整但需授权 key；PocketScan 已用 PdfRenderer 实现导入 | 20 |
-| 签名 / 水印 | 水印链路完整；PocketScan 已实现手写签名与文字水印 | 21 |
+| 签名 / 水印 | 水印链路完整；PocketScan 已实现手写签名、文字水印与手写标注 | 21 |
 | 发票 / 票据识别 | 识别、查验、编辑、Excel/PDF 导出链路完整（识别与 xlsx 生成在云端）；PocketScan 已实现本地字段抽取 + CSV 导出 | 22 |
 | 图片转 Word / Excel / PPT | `/image2json` 参数、JSON 版面结构、预览编辑与导出链路完整（还原与转档在云端）；PocketScan 未实现 | 23 |
 | 拍照翻译 | Android 侧采集/裁剪/路由完整，翻译与重绘在 Flutter；PocketScan 未实现 | 24 |
@@ -2105,3 +3377,83 @@ OCR 完成 → LocalOcrEngine 拿 OCR 行再跑 Multimodal/Taxonomy
 | 录音笔记 | 本版本无独立模块，仅有硬件扫描仪录音文案与手写笔记引擎 | 33 |
 | 扫描计数 | 分类/匹配接口与交互完整（计数模型在云端）；PocketScan 未实现 | 33 |
 | 文档转换工具 | 转换器分发与执行流程完整（转档在云端）；PocketScan 未实现 | 33 |
+| 文档管理 / 搜索 | 目录、标签、本地/语义搜索与删除链路完整；PocketScan 已实现标题/OCR 搜索、标签筛选与软删除回收站 | 34、48.3、48.4 |
+| AI 解题 / 问答 | 拍摄、裁边、语言选择与结果路由完整（解题在 H5/服务端）；PocketScan 未实现 | 35 |
+| 相机拍摄引擎 | 模式分发、相机后端选择、闪光/分辨率/变焦/设置项与拍摄入库队列完整；PocketScan 使用 CameraX，已实现双击对焦、双指缩放、拖拽预览、网格线与水平仪 | 36、48.5 |
+| 多图编辑 / 页面管理 | 页面模型、拖动排序、多选旋转/删除、异步处理队列与保存语义完整；PocketScan 已实现页面管理（长按拖动排序、全选/多选、批量旋转与删除、页码重排） | 37、37.7 |
+| 主界面与模板 | 路由、首页模块、新建/导入菜单、文件夹模板与预设数据结构完整（模板内容由服务端下发）；PocketScan 未实现文件夹与模板 | 38 |
+| 设置中心 / 偏好体系 | 扫描、导出/PDF、OCR、安全、存储设置的键名与默认值完整（云服务/自动上传依赖账号，不深挖） | 39 |
+| 文档导入链路 | 系统文档、相册、PDF、微信、外部打开的入口、类型判断、转换矩阵与入库链路完整（Office/微信依赖外部能力） | 40 |
+| 云同步细节 | 同步前检查、消息类型、文件夹版本/重试、优先上传、补偿同步、图片下载、Office 同步与自动上传（云端接口不可复用） | 41 |
+| 分享与打印细节 | 面板格式/工厂、渠道包名与 Intent、数据模式、安全链接、压缩流程与打印入口完整；PocketScan 已实现长图/JPG/PDF 分享、系统打印与加密 PDF | 42、48.5 |
+| 账号与登录体系 | 登录方式与上次登录跳转、二维码登录确认、多账号切换（最多 5）、绑定/改绑/昵称、登录设备与账号管理接口、注销检查与本地清理完整（云端接口不可复用） | 43 |
+| 本地文件备份 | 入口与实验开关、MediaStore 扫描类型、MD5 去重、备份目录、逐文件导入队列、上传与状态机完整（云端上传不可复用）；PocketScan 已实现本地 zip 备份/恢复 | 44、48.6 |
+| 图片修复 / 上色 | 双模式采集、裁剪与手动边框、云端修复调用与错误码、前后对比滑杆、保存/分享/相册链路完整（修复与上色在云端）；PocketScan 未实现 | 45 |
+| 会员 / 订阅 / 支付 | 权益分层、Function 功能位、渠道码、商品模型、购买/登录拦截/结果码、Stripe 订阅管理、H5 购买桥完整（支付与权益在云端）；PocketScan 不复刻 | 46 |
+
+## 48. PocketScan 本轮扩展（页面管理 / 数据安全 / 导出）
+
+本轮按第 37、34、36、42、44 节逆向结论补齐了一批本地能力，均已编译通过，真机验证状态见 48.7。
+
+### 48.1 页面管理补齐
+
+| 能力 | 实现 |
+|---|---|
+| 单页快捷菜单 | 正常模式下每张页面卡片右侧「更多」：左转 90°、右转 90°、复制页面、重拍、删除页面 |
+| 复制页面 | `DocumentRepository.copyPages`：按页面顺序逐页解码原图，另存为新页面文件并插入到原页之后，后续 `orderIndex` 顺延；管理页底部新增「复制」批量入口 |
+| 重拍 | 新增 `retake/{documentId}/{pageId}` 路由，复用拍摄页；拍完直接 `updatePageBitmap(pageId, 新图, ORIGINAL)` 原位替换并返回，不新建页面 |
+| 排序/旋转/删除 | 沿用第 37.7 节实现；删除改为软删除（见 48.3） |
+
+### 48.2 算法修复
+
+- 双页拆分（`DoublePageSplitter`）：原实现只找暗谷且要求严格局部极大，遇到"书缝是白边亮缝"的书页或正文暗块会漏检/误检。新实现：
+  1. 只在中部 40%~60% 搜索；
+  2. 取与左右两侧（4%~10% 宽度）平均明暗差最大的一列，暗谷、亮缝都支持；
+  3. 用上/中/下三段分别复核，至少两段反差 >3 才接受；
+  4. 整列反差阈值 14。
+  实测 4058×2868 书页在 55% 处检出亮缝（反差 21.9），单页扫描图反差均 <12 被拒绝。
+- 去阴影黑弧带：`ImageStore.savePage` 在 JPEG 编码前统一铺白底，`renderCropped` 透视输出也先铺白，消除透明像素被 JPEG 压成黑色造成的边缘黑弧。
+
+### 48.3 软删除与最近删除
+
+- `pages` 表新增 `deletedAt`（Room v4 迁移），删除页面只写时间戳、保留图片文件；
+- 文档详情「更多 → 最近删除」列出已删页面，可恢复（追加到末尾）或彻底删除（删库行 + 图片）；
+- 正常列表、导出、OCR、页面管理均自动过滤已删页面；页码在删除后自动压紧。
+
+### 48.4 搜索、标签
+
+- `documents` 表新增 `tags`（Room v5 迁移），文档详情「更多 → 标签」用逗号分隔编辑；
+- 首页新增搜索框：匹配标题与各页 OCR 缓存文本；标签行按现有标签筛选；
+- 文档卡片展示标签，搜索结果为空时显示提示。
+
+### 48.5 相机、打印、加密 PDF
+
+- 拍摄页新增网格线（三分构图）与水平仪（重力传感器计算倾角，±1.5° 变绿）；
+- 文档详情「更多 → 打印」：导出 PDF 后通过 `PdfPrintAdapter` 交给系统 `PrintManager`；
+- 「更多 → 加密导出 PDF」：输入至少 4 位密码，使用 PDFBox-Android 以 128 位加密写入标准安全字典后分享。
+
+### 48.6 备份、增强调节、OCR 导出
+
+- 首页「更多 → 备份到文件 / 从备份恢复」：zip 内含数据库三件套与全部页面图；恢复前关闭数据库，替换后重启进程；
+- 编辑页滤镜行新增「调节」：对比度 0.5~2.0、亮度 -60~80，预览用颜色矩阵叠加、保存时作用于滤镜之后；
+- OCR 结果弹窗新增「导出 TXT」（分享文本文件），仍保留复制；
+- 新增 `pc-controller/tools/device-snapshot.ps1`：一键保存/恢复设备数据库与页面图，替代手工 base64 流程。
+
+### 48.7 验证状态
+
+- 编译：`:app:assembleDebug` 通过（含 PDFBox-Android 依赖解析）；
+- 真机（1200×2670）已验证：
+  - Room v3→v4（`deletedAt`）、v4→v5（`tags`）迁移正常，首页、搜索框、标签行显示正确；
+  - 搜索：输入 `PDF` 仅命中标题含 PDF 的文档；标签输入 `work` 保存后首页出现 chip，卡片显示标签，点 chip 过滤生效；
+  - 单页菜单：左转/右转/复制/重拍/删除均可用；复制后页数 +1 并提示「已复制 1 页」；
+  - 软删除：删除后页数减 1，「最近删除」可恢复（追加末尾），再次删除后可「彻底删除」且回收站显示「暂无已删除页面」；
+  - 重拍：从页面菜单进入拍摄页，网格线与水平仪图标存在；网格叠层显示三分线，水平线随整机倾角旋转，倾角 >1.5° 时显示白色；
+  - 双页拆分：此前失败的书页拆分成功（2 页），提示「已拆分 1 页双页」；
+  - 网格/水平仪：网格正常；水平仪倾角公式修正为 `atan2(ax, ay)`，实拍画面中水平线方向与重力投影一致；
+  - 打印：进入系统打印界面并显示文档预览；
+  - 加密 PDF：分享面板出现，导出文件含 `/Encrypt`（Python latin-1 校验）；
+  - 增强调节：弹窗可调对比度/亮度并实时预览，保存流程无报错；
+  - 应用内备份：`/sdcard/Download/PocketScan_backup_20261204_2309.zip`（约 7.3MB）含 db 三件套 + 13 个页面；应用内恢复后自动重启，文档与标签完整；
+  - 快照脚本：`device-snapshot.ps1` 的 save/restore 已可用（修复见下）。
+- 快照脚本数据损坏问题：原实现把 base64 文本通过 PowerShell stdin 管道喂给 `adb shell ... base64 -d`，大数据量下写入会被截断/污染导致 db 损坏。改为先 `adb push` 到 `/data/local/tmp/ps_restore.b64`，`chmod 644` 后用 `run-as ... base64 -d <tmp> > <目标>` 解码，并校验远端 db 大小 ≥4096 字节；实测破坏 db 后恢复 40960 字节，启动后 12 个文档正常显示。
+- 未实现/限制：多语言 OCR 仅有中英模型；可搜索 PDF 文本层需要内嵌中文字体，本轮未做；软删除没有自动清理策略，需要手动清空。

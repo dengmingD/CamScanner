@@ -3,7 +3,7 @@ package com.example.pocketscan.core.model
 enum class PageFilter(val label: String) {
     ORIGINAL("原图"),
     MAGIC("魔法增强"),
-    WHITEBOARD("白板"),
+    WHITEBOARD("白板增强"),
     GRAYSCALE("黑白"),
     DESHADOW("去阴影")
 }
@@ -14,7 +14,8 @@ data class ScanPage(
     val imagePath: String,
     val orderIndex: Int,
     val filter: PageFilter,
-    val ocrText: String = ""
+    val ocrText: String = "",
+    val deletedAt: Long? = null
 )
 
 data class ScanDocument(
@@ -22,7 +23,8 @@ data class ScanDocument(
     val title: String,
     val createdAt: Long,
     val updatedAt: Long,
-    val pages: List<ScanPage>
+    val pages: List<ScanPage>,
+    val tags: List<String> = emptyList()
 )
 
 /** 一页票据的要素，pageId 同时作为主键。 */

@@ -1,19 +1,28 @@
 package com.example.pocketscan.core.imaging
 
 import android.graphics.Bitmap
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 双页拆分：在图片中部找书脊暗谷，按竖直中线切成左右两页。
+ * 双页拆分：在图片中部找书脊（暗谷或亮缝），按竖直中线切成左右两页。
  *
  * 扫描全能王用 native 的 PageScanner.ScanImgPNew 做四边形检测；
- * 这里用列方向暗度投影做轻量近似，适合书脊明显、拍摄较正的场景。
+ * 这里用列方向明暗投影做轻量近似：
+ * - 书脊既可能是书缝阴影（暗谷），也可能是两页白边的亮缝，因此取“与两侧反差最大”的列；
+ * - 只在中部 40%~60% 搜索，避免把正文的深色内容当成书脊；
+ * - 用上/中/下三段分别复核反差，至少两段成立才接受，减少误切。
  */
 object DoublePageSplitter {
 
     private const val TARGET_WIDTH = 480
-    private const val MIN_SPINE_GAIN = 10f
+
+    /** 书脊与两侧的平均明暗差下限。 */
+    private const val MIN_CONTRAST = 14f
+
+    /** 单段垂直复核的反差下限。 */
+    private const val BAND_CONTRAST = 3f
 
     /** 返回 1 张（未检测到双页）或 2 张（左、右半页）。不会回收入参。 */
     fun split(source: Bitmap): List<Bitmap> {
@@ -38,78 +47,92 @@ object DoublePageSplitter {
         scaled.getPixels(pixels, 0, width, 0, 0, width, height)
         if (scaled !== source) scaled.recycle()
 
-        val startY = (height * 0.12f).toInt()
-        val endY = (height * 0.88f).toInt().coerceAtMost(height)
-        if (endY - startY < 20) return null
+        val top = (height * 0.12f).toInt()
+        val bottom = (height * 0.88f).toInt().coerceAtMost(height)
+        if (bottom - top < 20) return null
+        val cuts = intArrayOf(
+            top,
+            (height * 0.45f).toInt().coerceIn(top, bottom),
+            (height * 0.72f).toInt().coerceIn(top, bottom),
+            bottom
+        )
 
-        // 每列平均暗度（255 - 灰度）
-        val darkness = FloatArray(width)
-        for (x in 0 until width) {
-            var sum = 0L
-            for (y in startY until endY) {
-                val color = pixels[y * width + x]
-                val gray = ((color shr 16 and 0xFF) * 299 +
-                    (color shr 8 and 0xFF) * 587 +
-                    (color and 0xFF) * 114) / 1000
-                sum += 255 - gray
-            }
-            darkness[x] = sum.toFloat() / (endY - startY)
-        }
-
-        // 水平平滑，避免单列噪声
-        val radius = max(2, width / 120)
-        val smooth = FloatArray(width)
-        for (x in 0 until width) {
-            var sum = 0f
-            var count = 0
-            for (dx in -radius..radius) {
-                val nx = x + dx
-                if (nx in 0 until width) {
-                    sum += darkness[nx]
-                    count++
+        fun columnDarkness(y0: Int, y1: Int): FloatArray {
+            val result = FloatArray(width)
+            if (y1 <= y0) return result
+            for (x in 0 until width) {
+                var sum = 0L
+                for (y in y0 until y1) {
+                    val color = pixels[y * width + x]
+                    val gray = ((color shr 16 and 0xFF) * 299 +
+                        (color shr 8 and 0xFF) * 587 +
+                        (color and 0xFF) * 114) / 1000
+                    sum += 255 - gray
                 }
+                result[x] = sum.toFloat() / (y1 - y0)
             }
-            smooth[x] = sum / count
+            return result
         }
 
-        val leftBound = (width * 0.25f).toInt()
-        val rightBound = (width * 0.75f).toInt()
-        if (rightBound - leftBound < 10) return null
+        val radius = max(2, width / 120)
+        fun smoothProfile(profile: FloatArray): FloatArray {
+            val smooth = FloatArray(width)
+            for (x in 0 until width) {
+                var sum = 0f
+                var count = 0
+                for (dx in -radius..radius) {
+                    val nx = x + dx
+                    if (nx in 0 until width) {
+                        sum += profile[nx]
+                        count++
+                    }
+                }
+                smooth[x] = sum / count
+            }
+            return smooth
+        }
 
-        val central = smooth.copyOfRange(leftBound, rightBound).sortedArray()
-        val median = central[central.size / 2]
+        fun mean(array: FloatArray, from: Int, until: Int): Float {
+            if (until <= from) return 0f
+            var sum = 0f
+            for (i in from until until) sum += array[i]
+            return sum / (until - from)
+        }
 
-        var peakIndex = leftBound
-        var peak = smooth[leftBound]
+        val overall = smoothProfile(columnDarkness(top, bottom))
+        val bands = (0 until 3).map { index ->
+            smoothProfile(columnDarkness(cuts[index], cuts[index + 1]))
+        }
+
+        val leftBound = (width * 0.40f).toInt()
+        val rightBound = (width * 0.60f).toInt()
+        if (rightBound - leftBound < 6) return null
+        val inner = max(3, (width * 0.04f).toInt())
+        val outer = max(inner + 3, (width * 0.10f).toInt())
+
+        var bestX = -1
+        var bestGain = 0f
+        var bestConsistency = 0
         for (x in leftBound until rightBound) {
-            if (smooth[x] > peak) {
-                peak = smooth[x]
-                peakIndex = x
+            val l0 = max(0, x - outer)
+            val l1 = max(0, x - inner)
+            val r0 = min(width, x + inner)
+            val r1 = min(width, x + outer)
+            if (l1 <= l0 || r1 <= r0) continue
+            val side = (mean(overall, l0, l1) + mean(overall, r0, r1)) / 2f
+            val gain = abs(overall[x] - side)
+            if (gain > bestGain) {
+                var consistency = 0
+                bands.forEach { band ->
+                    val bandSide = (mean(band, l0, l1) + mean(band, r0, r1)) / 2f
+                    if (abs(band[x] - bandSide) > BAND_CONTRAST) consistency++
+                }
+                bestGain = gain
+                bestX = x
+                bestConsistency = consistency
             }
         }
-        if (peak - median < MIN_SPINE_GAIN) return null
-
-        // 峰值必须是局部极大，避免把整块暗区当书脊
-        for (dx in -3..3) {
-            if (dx == 0) continue
-            val nx = peakIndex + dx
-            if (nx in 0 until width && smooth[nx] >= peak) return null
-        }
-
-        // 书脊应明显暗于左右两侧
-        var sideSum = 0f
-        var sideCount = 0
-        for (x in 0 until leftBound) {
-            sideSum += smooth[x]
-            sideCount++
-        }
-        for (x in rightBound until width) {
-            sideSum += smooth[x]
-            sideCount++
-        }
-        val sideAverage = if (sideCount > 0) sideSum / sideCount else 0f
-        if (peak - sideAverage < MIN_SPINE_GAIN * 0.6f) return null
-
-        return (peakIndex / scale).toInt().coerceIn(4, source.width - 4)
+        if (bestX < 0 || bestGain < MIN_CONTRAST || bestConsistency < 2) return null
+        return (bestX / scale).toInt().coerceIn(4, source.width - 4)
     }
 }

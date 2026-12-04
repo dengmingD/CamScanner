@@ -85,6 +85,7 @@ dependencies {
     implementation(libs.opencv)
     implementation(libs.onnxruntime.android)
     implementation(libs.zxing.core)
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
